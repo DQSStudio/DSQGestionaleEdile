@@ -668,7 +668,7 @@ function DashKpi({ label, value, note, noteTone, valueColor, compactLabel = true
   );
 }
 
-function Dashboard({ onNavigate, onOpenProject, projects, listini, activeListinoId, fornitoriCatalog, profile }) {
+function Dashboard({ onNavigate, onOpenProject, projects, listini, activeListinoId, fornitoriCatalog, profile, studioSettings }) {
   const activeListino = listini.find((l) => l.id === activeListinoId) || listini[0];
   const listinoVoci = activeListino ? flattenListino(activeListino) : [];
   const macrosezioni = activeListino?.macros?.length || 0;
@@ -736,8 +736,10 @@ function Dashboard({ onNavigate, onOpenProject, projects, listini, activeListino
 
   const work = projects.map((p) => {
     const h = p.header || {};
-    const start = parseWorkDate(h.dataInizioLavori);
-    const endRaw = parseWorkDate(h.dataFineLavori);
+    // Se il progetto ha un cronoprogramma di cantiere, inizio e fine lavori vengono da lì.
+    const cs = cronoSpan(p);
+    const start = cs ? new Date(`${cs.start}T00:00:00`) : parseWorkDate(h.dataInizioLavori);
+    const endRaw = cs ? new Date(`${cs.end}T00:00:00`) : parseWorkDate(h.dataFineLavori);
     const end = endRaw && start && endRaw < start ? start : endRaw;
     return { project: p, start, end, status: latestStatus(p) };
   });
@@ -840,6 +842,8 @@ function Dashboard({ onNavigate, onOpenProject, projects, listini, activeListino
         <DashKpi label="MODIFICHE ULTIME 48H" value={ultime48h.length} note={`su ${progetti48h} progett${progetti48h === 1 ? 'o' : 'i'}`} noteTone={ultime48h.length > 0 ? 'up' : null} compactLabel={false} />
         <DashKpi label="IN PARTENZA ENTRO 30GG" value={inPartenza30} valueColor={C.maroon} note="da preparare listino/team" compactLabel={false} />
       </div>
+
+      <DashOrdiniDaFare projects={projects} defBuf={cronoMargin(studioSettings)} onOpenProject={onOpenProject} />
 
       {/* COMPUTI DA APPROVARE */}
       <section style={{ ...DASH.card, padding: '18px 22px', overflowX: 'auto' }}>
@@ -1547,6 +1551,12 @@ function VoceModal({ locations, initialLocationIdx = 0, initialVoce = null, onCl
   const [priceImpresa, setPriceImpresa] = useState(initialVoce?.priceImpresa || '');
   const [priceCliente, setPriceCliente] = useState(initialVoce?.priceCliente || '');
   const [note, setNote] = useState(initialVoce?.note || '');
+  // Tempistiche di cantiere (cronoprogramma): durata in giorni lavorativi, tempo di fornitura e avviso d'ordine.
+  const [durata, setDurata] = useState(initialVoce?.durata ? String(initialVoce.durata) : '');
+  const [fornitura, setFornitura] = useState(initialVoce?.fornitura ? String(initialVoce.fornitura) : '');
+  const [avvisoOrdine, setAvvisoOrdine] = useState(!!initialVoce?.avvisoOrdine);
+  const [margineOrdine, setMargineOrdine] = useState(initialVoce?.margineOrdine === undefined || initialVoce?.margineOrdine === null ? '' : String(initialVoce.margineOrdine));
+  const fornituraN = Math.max(0, Math.round(Number(String(fornitura).replace(',', '.')) || 0));
   const previewImpresa = parseEuro(priceImpresa);
   const previewCliente = evalClientPrice(priceCliente, previewImpresa);
 
@@ -1602,6 +1612,35 @@ function VoceModal({ locations, initialLocationIdx = 0, initialVoce = null, onCl
         </p>
         <InvertedPriceNote impresa={previewImpresa} cliente={previewCliente} />
 
+        <div style={{ border: `1.5px solid ${C.maroon}`, borderRadius: 12, padding: '12px 12px 6px', margin: '4px 0 14px', background: '#FFFCFA' }}>
+          <p style={{ fontSize: 13, fontWeight: 700, margin: '0 0 8px', color: C.black }}>Tempistiche di cantiere</p>
+          <div style={{ display: 'flex', gap: 10 }}>
+            <div style={{ flex: 1 }}>
+              <label style={{ fontSize: 11, fontWeight: 700, color: C.midGray }}>Durata lavorazione</label>
+              <input type="number" min={0} value={durata} onChange={(e) => setDurata(e.target.value)} placeholder="giorni lavorativi" style={{ width: '100%', fontSize: 12, padding: '8px 10px', borderRadius: 8, border: `1px solid ${C.paleGray}`, margin: '4px 0 8px' }} />
+            </div>
+            <div style={{ flex: 1 }}>
+              <label style={{ fontSize: 11, fontWeight: 700, color: C.midGray }}>Tempo di fornitura</label>
+              <input type="number" min={0} value={fornitura} onChange={(e) => setFornitura(e.target.value)} placeholder="giorni" style={{ width: '100%', fontSize: 12, padding: '8px 10px', borderRadius: 8, border: `1px solid ${C.paleGray}`, margin: '4px 0 8px' }} />
+            </div>
+          </div>
+          <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12.5, color: C.black, margin: '0 0 8px', cursor: fornituraN ? 'pointer' : 'default', opacity: fornituraN ? 1 : 0.5 }}>
+            <input type="checkbox" checked={avvisoOrdine && fornituraN > 0} disabled={!fornituraN} onChange={(e) => setAvvisoOrdine(e.target.checked)} />
+            Avvisami quando ordinare
+          </label>
+          {avvisoOrdine && fornituraN > 0 && (
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, margin: '0 0 8px', flexWrap: 'wrap' }}>
+              <label style={{ fontSize: 11, fontWeight: 700, color: C.midGray }}>Margine</label>
+              <input type="number" min={0} value={margineOrdine} onChange={(e) => setMargineOrdine(e.target.value)} placeholder="studio" style={{ width: 80, fontSize: 12, padding: '6px 8px', borderRadius: 8, border: `1px solid ${C.paleGray}` }} />
+              <span style={{ fontSize: 11, color: C.gray }}>giorni in più (vuoto = quello delle Impostazioni studio, {CRONO_DEFAULT_MARGIN} se non cambiato)</span>
+            </div>
+          )}
+          <p style={{ fontSize: 11, color: C.gray, margin: '0 0 6px', lineHeight: 1.45 }}>
+            {Number(durata) > 0 ? 'Aggiungendo la voce a un computo, la lavorazione entra da sola nel cronoprogramma del progetto.' : 'Senza durata la voce non entra da sola nel cronoprogramma.'}
+            {avvisoOrdine && fornituraN > 0 && ` L'avviso arriva ${fornituraN} giorni di fornitura + margine prima dell'inizio della lavorazione.`}
+          </p>
+        </div>
+
         <label style={{ fontSize: 11, fontWeight: 700, color: C.midGray }}>Note (facoltative, solo uso interno)</label>
         <textarea
           value={note}
@@ -1624,7 +1663,9 @@ function VoceModal({ locations, initialLocationIdx = 0, initialVoce = null, onCl
             onClick={() => {
               if (!desc.trim()) return;
               const finalUnit = unit === 'Altro' ? (customUnit || '—') : unit;
-              onSave(locations[locationIdx].path, { code: code || '—', desc, unit: finalUnit, priceImpresa: priceImpresa || '0,00', priceCliente: priceCliente || '', note: note || '', updatedAt: new Date().toISOString() }, offerAddToComputo && !isEdit && addToComputo);
+              const durN = Math.max(0, Math.round(Number(String(durata).replace(',', '.')) || 0));
+              const timing = { durata: durN || '', fornitura: fornituraN || '', avvisoOrdine: !!(avvisoOrdine && fornituraN > 0), margineOrdine: margineOrdine === '' ? '' : Math.max(0, Math.round(Number(margineOrdine) || 0)) };
+              onSave(locations[locationIdx].path, { code: code || '—', desc, unit: finalUnit, priceImpresa: priceImpresa || '0,00', priceCliente: priceCliente || '', note: note || '', ...timing, updatedAt: new Date().toISOString() }, offerAddToComputo && !isEdit && addToComputo);
               onClose();
             }}
             style={{ background: C.maroon, color: C.white, border: 'none', padding: '9px 14px', borderRadius: 8, fontSize: 12, fontWeight: 600 }}
@@ -2301,6 +2342,12 @@ function EditableCatalog({ macros, setMacros, projects, setProjects, listinoId }
                                     <span style={{ flex: '1 1 160px', minWidth: 0, fontWeight: 300, color: C.black }}>
                                       {hl(v.desc)}
                                       {v.note && <span style={{ display: 'block', margin: '3px 0 0', fontSize: 10.5, color: '#8B8178', fontStyle: 'italic' }}>📝 {v.note}</span>}
+                                      {(Number(v.durata) > 0 || Number(v.fornitura) > 0) && (
+                                        <span style={{ display: 'flex', gap: 6, flexWrap: 'wrap', margin: '4px 0 0' }}>
+                                          {Number(v.durata) > 0 && <span style={{ fontSize: 11, background: '#F1ECE5', color: '#4A403C', borderRadius: 999, padding: '1px 8px' }}>⏱ {v.durata} gg lav.</span>}
+                                          {Number(v.fornitura) > 0 && <span style={{ fontSize: 11, background: v.avvisoOrdine ? '#F6EDEB' : '#F1ECE5', color: v.avvisoOrdine ? '#862D2D' : '#4A403C', borderRadius: 999, padding: '1px 8px' }}>{v.avvisoOrdine ? '🔔' : '📦'} fornitura {v.fornitura} gg</span>}
+                                        </span>
+                                      )}
                                     </span>
                                     <span style={{ width: 54, flexShrink: 0, color: '#8B8178', fontSize: 12 }}>{v.unit}</span>
                                     <span style={{ width: 92, flexShrink: 0, textAlign: 'right', fontWeight: 500, color: C.black }}>{formatEuro(impresaVal)}</span>
@@ -3848,7 +3895,688 @@ function RevisionTitleModal({ rev, onSave, onCancel }) {
   );
 }
 
-function ProjectDetailPage({ project, onBack, onUpdateProject, listini, onUpdateListini, fornitoriCatalog, initialRevisionId, requestPdf, onOpenRilievo, profile }) {
+// ===================== Cronoprogramma di cantiere =====================
+// Ogni voce del computo di riferimento che nel listino ha una "durata lavorazione" diventa una lavorazione del
+// cronoprogramma (project.cronoprogramma.tasks), con data di inizio e durata in giorni LAVORATIVI (sabato,
+// domenica e festività nazionali non si contano). Le nuove voci entrano da sole in coda alla loro macrosezione;
+// le date spostate a mano non vengono mai ritoccate. Se nel listino la voce ha un "tempo di fornitura" con
+// l'avviso acceso, la lavorazione genera un avviso d'ordine: data ordine = inizio − fornitura − margine (margine
+// della voce, oppure quello predefinito in Impostazioni studio). Struttura salvata (nel blob del workspace):
+//   cronoprogramma = { startDate, refRevisionId, alertEmails: [..], tasks: [{ id, itemId, code, name, macro,
+//     start: 'yyyy-mm-dd', dur, sup, al, buf, ordered, orderedAt, manual, inComputo, hidden }] }
+// itemId collega la lavorazione alla voce del computo (gli id delle voci restano uguali nelle copie delle
+// revisioni); inComputo=false quando la voce non c'è più nel computo di riferimento (la lavorazione resta salvata,
+// nascosta, così se la voce torna ritrova le sue date); hidden=true quando la si toglie a mano dal cronoprogramma.
+// Le date sono stringhe ISO trattate in UTC: niente slittamenti di un giorno per il fuso orario.
+const CRONO_DEFAULT_MARGIN = 14;
+const CRONO_COLORS = ['#862D2D', '#8C6E5D', '#B08A3E', '#4F7A8A', '#5E7F6B', '#8A5A44', '#6F665F', '#8E7C9A', '#3F5B73', '#A0623B'];
+const cdPad = (n) => String(n).padStart(2, '0');
+const cdD = (s) => { const [y, m, d] = String(s).split('-').map(Number); return new Date(Date.UTC(y, (m || 1) - 1, d || 1)); };
+const cdS = (dt) => dt.toISOString().slice(0, 10);
+const cdAdd = (s, n) => { const d = cdD(s); d.setUTCDate(d.getUTCDate() + n); return cdS(d); };
+const cdDiff = (a, b) => Math.round((cdD(b) - cdD(a)) / 864e5);
+const cdDow = (s) => (cdD(s).getUTCDay() + 6) % 7; // 0 = lunedì … 6 = domenica
+const cdToday = () => { const n = new Date(); return `${n.getFullYear()}-${cdPad(n.getMonth() + 1)}-${cdPad(n.getDate())}`; };
+const cdValid = (s) => typeof s === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(s);
+const cdHolidayCache = {};
+function cdHolidays(year) {
+  if (cdHolidayCache[year]) return cdHolidayCache[year];
+  // Pasqua (algoritmo gregoriano anonimo) → Pasquetta; più le festività nazionali fisse.
+  const a = year % 19, b = Math.floor(year / 100), c = year % 100, d = Math.floor(b / 4), e = b % 4;
+  const f = Math.floor((b + 8) / 25), g = Math.floor((b - f + 1) / 3), h = (19 * a + b - d - g + 15) % 30;
+  const i = Math.floor(c / 4), k = c % 4, l = (32 + 2 * e + 2 * i - h - k) % 7, m = Math.floor((a + 11 * h + 22 * l) / 451);
+  const month = Math.floor((h + l - 7 * m + 114) / 31), day = ((h + l - 7 * m + 114) % 31) + 1;
+  const set = new Set(['01-01', '01-06', '04-25', '05-01', '06-02', '08-15', '11-01', '12-08', '12-25', '12-26'].map((x) => `${year}-${x}`));
+  set.add(cdAdd(`${year}-${cdPad(month)}-${cdPad(day)}`, 1));
+  cdHolidayCache[year] = set;
+  return set;
+}
+const cdIsHoliday = (s) => cdHolidays(Number(s.slice(0, 4))).has(s);
+const cdIsWork = (s) => cdDow(s) < 5 && !cdIsHoliday(s);
+const cdNextWork = (s) => { let x = s; for (let i = 0; i < 30 && !cdIsWork(x); i++) x = cdAdd(x, 1); return x; };
+const cdPrevWork = (s) => { let x = s; for (let i = 0; i < 30 && !cdIsWork(x); i++) x = cdAdd(x, -1); return x; };
+const cdEnd = (start, dur) => {
+  let s = cdNextWork(start); let c = 1; const n = Math.max(1, Math.round(Number(dur) || 1));
+  for (let g = 0; c < n && g < 4000; g++) { s = cdAdd(s, 1); if (cdIsWork(s)) c++; }
+  return s;
+};
+const cdWorkBetween = (a, b) => { let c = 0; for (let s = a, g = 0; s <= b && g < 4000; s = cdAdd(s, 1), g++) if (cdIsWork(s)) c++; return Math.max(1, c); };
+const cdFmt = (s) => cdD(s).toLocaleDateString('it-IT', { day: '2-digit', month: '2-digit', year: 'numeric', timeZone: 'UTC' });
+const cdFmtLong = (s) => cdD(s).toLocaleDateString('it-IT', { weekday: 'short', day: 'numeric', month: 'long', timeZone: 'UTC' });
+const cdMonthLabel = (s) => cdD(s).toLocaleDateString('it-IT', { month: 'long', year: 'numeric', timeZone: 'UTC' });
+const cronoMargin = (studioSettings) => {
+  const v = studioSettings?.margineOrdini;
+  return v === undefined || v === null || v === '' || Number.isNaN(Number(v)) ? CRONO_DEFAULT_MARGIN : Math.max(0, Math.round(Number(v)));
+};
+// Nome breve della lavorazione: la descrizione della voce fino alla prima virgola (le descrizioni tecniche sono lunghe).
+const cronoItemName = (it) => {
+  const full = String(it?.desc || it?.code || 'Voce').split('\n')[0].trim();
+  const cut = full.indexOf(',') > 15 ? full.slice(0, full.indexOf(',')) : full;
+  return (cut.length > 70 ? `${cut.slice(0, 68)}…` : cut) || 'Voce';
+};
+const isEmailLike = (s) => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(String(s || '').trim());
+
+function normalizeCrono(project) {
+  const raw = project?.cronoprogramma || {};
+  const startDate = cdValid(raw.startDate) ? raw.startDate : cdToday();
+  const tasks = (Array.isArray(raw.tasks) ? raw.tasks : []).map((t) => {
+    if (cdValid(t.start)) return t;
+    // vecchio formato (una barra per categoria, inizio come "giorni dall'inizio lavori"): diventa una lavorazione manuale
+    return {
+      id: t.id || `m${Math.random().toString(36).slice(2)}`, itemId: null, code: '', name: t.name || 'Lavorazione', macro: '',
+      start: cdNextWork(cdAdd(startDate, Number(t.startDay) || 0)), dur: Math.max(1, Math.round(Number(t.durationDays) || 1)),
+      sup: 0, al: false, buf: null, ordered: false, manual: true, inComputo: true,
+    };
+  });
+  return { ...raw, startDate, tasks, alertEmails: Array.isArray(raw.alertEmails) ? raw.alertEmails : [], refRevisionId: raw.refRevisionId ?? null };
+}
+
+function cronoRefRevision(project, crono) {
+  const revs = project?.revisions || [];
+  if (crono?.refRevisionId != null) {
+    const r = revs.find((x) => String(x.id) === String(crono.refRevisionId));
+    if (r) return r;
+  }
+  return revs[revs.length - 1] || null;
+}
+
+// Tempistiche delle voci di listino (durata/fornitura/avviso) per codice, prese da tutti i listini dello studio.
+function listinoTimingMap(listini) {
+  const map = new Map();
+  (listini || []).forEach((l) => (l.macros || []).forEach((m) => (m.categorie || []).forEach((c) => (c.sottocategorie || []).forEach((s) => (s.voci || []).forEach((v) => {
+    const dur = Math.round(Number(String(v.durata ?? '').replace(',', '.')) || 0);
+    if (!v.code || v.code === '—' || dur <= 0 || map.has(v.code)) return;
+    const sup = Math.max(0, Math.round(Number(String(v.fornitura ?? '').replace(',', '.')) || 0));
+    const bufRaw = v.margineOrdine;
+    const buf = bufRaw === '' || bufRaw === null || bufRaw === undefined || Number.isNaN(Number(bufRaw)) ? null : Math.max(0, Math.round(Number(bufRaw)));
+    map.set(v.code, { dur, sup, al: !!v.avvisoOrdine && sup > 0, buf });
+  })))));
+  return map;
+}
+
+const cronoActive = (t) => t && !t.hidden && t.inComputo !== false;
+
+// Allinea le lavorazioni al computo di riferimento. Restituisce il nuovo elenco, oppure null se non cambia nulla
+// (così l'effetto che lo usa non salva a vuoto e non entra in un ciclo).
+function syncCronoTasks(crono, revision, timing) {
+  const items = (revision?.items || []).filter((it) => it.type !== 'subtotal');
+  const itemById = new Map(items.map((it) => [String(it.id), it]));
+  let changed = false;
+  const tasks = crono.tasks.map((t) => {
+    if (t.itemId === null || t.itemId === undefined) return t;
+    const it = itemById.get(String(t.itemId));
+    if (!it) { if (t.inComputo !== false) { changed = true; return { ...t, inComputo: false }; } return t; }
+    const macro = it.section || it.macro || 'Voci varie';
+    const name = cronoItemName(it);
+    const code = it.code || '';
+    if (t.inComputo === false || t.macro !== macro || t.name !== name || t.code !== code) { changed = true; return { ...t, inComputo: true, macro, name, code }; }
+    return t;
+  });
+  const known = new Set(tasks.filter((t) => t.itemId !== null && t.itemId !== undefined).map((t) => String(t.itemId)));
+  items.forEach((it) => {
+    const key = String(it.id);
+    if (known.has(key)) return;
+    const tm = timing.get(it.code);
+    if (!tm) return;
+    const macro = it.section || it.macro || 'Voci varie';
+    const active = tasks.filter(cronoActive);
+    const same = active.filter((t) => t.macro === macro);
+    const pool = same.length ? same : active;
+    const lastEnd = pool.reduce((mx, t) => { const e = cdEnd(t.start, t.dur); return e > mx ? e : mx; }, '');
+    const start = lastEnd ? cdNextWork(cdAdd(lastEnd, 1)) : cdNextWork(crono.startDate);
+    tasks.push({ id: `t${key}`, itemId: it.id, code: it.code || '', name: cronoItemName(it), macro, start, dur: tm.dur, sup: tm.sup, al: tm.al, buf: tm.buf, ordered: false, manual: false, inComputo: true });
+    known.add(key);
+    changed = true;
+  });
+  return changed ? tasks : null;
+}
+
+function cronoOrderInfo(t, defBuf, today = cdToday()) {
+  if (!cronoActive(t) || !t.al || !(Number(t.sup) > 0)) return null;
+  const buf = t.buf === null || t.buf === undefined ? defBuf : Number(t.buf);
+  const date = cdAdd(t.start, -(Number(t.sup) + buf));
+  const base = { date, buf };
+  if (t.ordered) return { ...base, k: 'ok', txt: 'Ordinato', col: '#2F7A4E' };
+  const dd = cdDiff(today, date);
+  if (dd < 0) return { ...base, k: 'late', txt: `In ritardo di ${-dd} ${-dd === 1 ? 'giorno' : 'giorni'}`, col: '#B42318' };
+  if (dd === 0) return { ...base, k: 'due', txt: 'Da ordinare oggi', col: '#B42318' };
+  if (dd <= 7) return { ...base, k: 'due', txt: `Da ordinare entro ${dd} ${dd === 1 ? 'giorno' : 'giorni'}`, col: '#B42318' };
+  return { ...base, k: 'later', txt: `Fra ${dd} giorni`, col: '#8B8178' };
+}
+// Ordini da fare (in ritardo o entro 7 giorni) di un progetto: usati da dashboard, menu e scheda progetto.
+function cronoDueOrders(project, defBuf) {
+  if (!project?.cronoprogramma?.tasks?.length) return [];
+  return normalizeCrono(project).tasks.map((t) => ({ t, o: cronoOrderInfo(t, defBuf) })).filter((x) => x.o && (x.o.k === 'late' || x.o.k === 'due'))
+    .sort((a, b) => a.o.date.localeCompare(b.o.date));
+}
+// Inizio e fine lavori secondo il cronoprogramma (null se non ci sono lavorazioni).
+function cronoSpan(project) {
+  if (!project?.cronoprogramma?.tasks?.length) return null;
+  const act = normalizeCrono(project).tasks.filter(cronoActive);
+  if (!act.length) return null;
+  let start = act[0].start; let end = cdEnd(act[0].start, act[0].dur);
+  act.forEach((t) => { if (t.start < start) start = t.start; const e = cdEnd(t.start, t.dur); if (e > end) end = e; });
+  return { start, end };
+}
+
+const cr = {
+  btn: { border: `1px solid ${C.paleGray}`, background: '#fff', borderRadius: 999, padding: '8px 14px', fontSize: 13, fontWeight: 600, cursor: 'pointer', color: C.black, fontFamily: FONT },
+  btnSm: { border: `1px solid ${C.paleGray}`, background: '#fff', borderRadius: 999, padding: '5px 11px', fontSize: 12, fontWeight: 600, cursor: 'pointer', color: C.black, fontFamily: FONT, whiteSpace: 'nowrap' },
+  label: { fontSize: 11.5, fontWeight: 600, color: C.midGray, display: 'block', marginBottom: 4 },
+  input: { fontSize: 14, padding: '8px 10px', borderRadius: 9, border: `1px solid ${C.paleGray}`, background: '#fff', color: C.black, fontFamily: FONT },
+  st: { late: { background: '#FBEDEB', color: '#B42318' }, due: { background: '#FBEDEB', color: '#B42318' }, later: { background: '#EFE9E1', color: '#6F665F' }, ok: { background: '#E8F3EC', color: '#2F7A4E' } },
+};
+const crSeg = (on) => ({ border: 'none', background: on ? C.black : 'transparent', color: on ? '#fff' : C.midGray, padding: '6px 13px', borderRadius: 999, fontSize: 13, fontWeight: 500, cursor: 'pointer', fontFamily: FONT });
+
+function CronoTaskModal({ task, defBuf, onClose, onSave, onRemove }) {
+  const [name, setName] = useState(task.name || '');
+  const [start, setStart] = useState(task.start);
+  const [dur, setDur] = useState(String(task.dur));
+  const [sup, setSup] = useState(String(task.sup || 0));
+  const [buf, setBuf] = useState(task.buf === null || task.buf === undefined ? '' : String(task.buf));
+  const [al, setAl] = useState(!!task.al);
+  const [ordered, setOrdered] = useState(!!task.ordered);
+  const supN = Math.max(0, Math.round(Number(sup) || 0));
+  const bufN = buf === '' ? defBuf : Math.max(0, Math.round(Number(buf) || 0));
+  const startOk = cdValid(start);
+  return createPortal(
+    <div onClick={onClose} style={{ position: 'fixed', inset: 0, background: 'rgba(5,5,5,0.45)', display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 220, fontFamily: FONT }}>
+      <div onClick={(e) => e.stopPropagation()} style={{ background: C.white, borderRadius: 16, padding: 22, width: 460, maxWidth: 'calc(100vw - 32px)', maxHeight: '90vh', overflowY: 'auto' }}>
+        <h2 style={{ fontSize: 19, margin: '0 0 4px', color: C.black }}>Lavorazione</h2>
+        <p style={{ fontSize: 12.5, color: C.gray, margin: '0 0 14px' }}>{task.manual ? 'Lavorazione aggiunta a mano.' : `Collegata alla voce ${task.code || ''} del computo.`}</p>
+        <label style={cr.label}>Nome</label>
+        <input value={name} disabled={!task.manual} onChange={(e) => setName(e.target.value)} style={{ ...cr.input, width: '100%', marginBottom: 12, opacity: task.manual ? 1 : 0.75 }} />
+        <div style={{ display: 'flex', gap: 12, flexWrap: 'wrap' }}>
+          <div><label style={cr.label}>Inizio</label><input type="date" value={start} onChange={(e) => setStart(e.target.value)} style={cr.input} /></div>
+          <div><label style={cr.label}>Durata (giorni lavorativi)</label><input type="number" min={1} value={dur} onChange={(e) => setDur(e.target.value)} style={{ ...cr.input, width: 110 }} /></div>
+        </div>
+        {startOk && <p style={{ fontSize: 12.5, color: C.gray, margin: '6px 0 0' }}>Fine: {cdFmtLong(cdEnd(start, dur))}</p>}
+        <div style={{ borderTop: `1px solid ${C.paleGray}`, margin: '14px 0 10px' }} />
+        <div style={{ display: 'flex', gap: 12, flexWrap: 'wrap' }}>
+          <div><label style={cr.label}>Tempo di fornitura (giorni)</label><input type="number" min={0} value={sup} onChange={(e) => setSup(e.target.value)} style={{ ...cr.input, width: 110 }} /></div>
+          <div><label style={cr.label}>Margine (giorni)</label><input type="number" min={0} value={buf} placeholder={`${defBuf} (studio)`} onChange={(e) => setBuf(e.target.value)} style={{ ...cr.input, width: 120 }} /></div>
+        </div>
+        <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 14, margin: '12px 0 6px', cursor: supN ? 'pointer' : 'default', opacity: supN ? 1 : 0.5 }}>
+          <input type="checkbox" checked={al && supN > 0} disabled={!supN} onChange={(e) => setAl(e.target.checked)} style={{ width: 17, height: 17 }} /> Avvisami quando ordinare
+        </label>
+        {al && supN > 0 && startOk && (
+          <p style={{ fontSize: 13, color: '#4A433F', background: '#F8F3EC', borderRadius: 10, padding: '9px 12px', margin: '4px 0 8px' }}>
+            Ordine da fare entro <b>{cdFmtLong(cdAdd(start, -(supN + bufN)))}</b> ({supN} giorni di fornitura + {bufN} di margine).
+          </p>
+        )}
+        {al && supN > 0 && (
+          <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 14, margin: '6px 0', cursor: 'pointer' }}>
+            <input type="checkbox" checked={ordered} onChange={(e) => setOrdered(e.target.checked)} style={{ width: 17, height: 17 }} /> Già ordinato
+          </label>
+        )}
+        <div style={{ display: 'flex', gap: 8, justifyContent: 'space-between', marginTop: 16, flexWrap: 'wrap' }}>
+          <button onClick={() => { if (confirm(task.manual ? 'Eliminare questa lavorazione?' : 'Togliere questa lavorazione dal cronoprogramma? La voce resta nel computo e potrete rimetterla dall\'elenco "Voci senza lavorazione".')) { onRemove(); onClose(); } }} style={{ ...cr.btn, color: C.maroon }}>{task.manual ? '🗑 Elimina' : 'Togli dal cronoprogramma'}</button>
+          <div style={{ display: 'flex', gap: 8 }}>
+            <button onClick={onClose} style={cr.btn}>Annulla</button>
+            <button
+              disabled={!startOk}
+              onClick={() => {
+                onSave({
+                  name: task.manual ? (name.trim() || 'Lavorazione') : task.name,
+                  start: cdNextWork(start), dur: Math.max(1, Math.round(Number(dur) || 1)), sup: supN,
+                  buf: buf === '' ? null : bufN, al: al && supN > 0, ordered: al && supN > 0 ? ordered : false,
+                  orderedAt: ordered && !task.ordered ? new Date().toISOString() : (ordered ? task.orderedAt || null : null),
+                });
+                onClose();
+              }}
+              style={{ ...cr.btn, background: C.maroon, color: '#fff', border: 'none', opacity: startOk ? 1 : 0.5 }}
+            >Salva</button>
+          </div>
+        </div>
+      </div>
+    </div>,
+    document.body,
+  );
+}
+
+function CronoCantiere({ project, revisions, refRevision, listini, defBuf, onChange }) {
+  const crono = normalizeCrono(project);
+  const today = cdToday();
+  const [view, setView] = useState('gantt');
+  const [zoom, setZoom] = useState(26);
+  const [collapsed, setCollapsed] = useState({});
+  const [drag, setDrag] = useState(null); // { id, start, dur } anteprima durante il trascinamento
+  const dragRef = useRef(null);
+  const [modalTask, setModalTask] = useState(null);
+  const [calMonth, setCalMonth] = useState(null);
+  const [emailDraft, setEmailDraft] = useState('');
+  const [showNoTiming, setShowNoTiming] = useState(false);
+  const ganttRef = useRef(null);
+  const scrolledRef = useRef(false);
+
+  const groups = refRevision ? buildComputoGroups(refRevision) : [];
+  const macroOrder = groups.map((g) => g.name);
+  const colorOf = (macro) => { const i = macroOrder.indexOf(macro); return CRONO_COLORS[(i >= 0 ? i : macroOrder.length + (macro ? macro.length : 0)) % CRONO_COLORS.length]; };
+
+  const shown = crono.tasks.filter(cronoActive).map((t) => (drag && drag.id === t.id ? { ...t, start: drag.start, dur: drag.dur } : t));
+  const updateTasks = (fn) => onChange({ tasks: fn(crono.tasks) });
+  const patchTask = (id, patch) => updateTasks((ts) => ts.map((t) => (t.id === id ? { ...t, ...patch } : t)));
+
+  // voci del computo senza lavorazione (senza durata nel listino, oppure tolte a mano)
+  const items = (refRevision?.items || []).filter((it) => it.type !== 'subtotal');
+  const linked = new Map(crono.tasks.filter((t) => t.itemId !== null && t.itemId !== undefined).map((t) => [String(t.itemId), t]));
+  const noTiming = items.filter((it) => { const t = linked.get(String(it.id)); return !t || t.hidden; });
+
+  const lastEndOf = (macro) => {
+    const act = crono.tasks.filter(cronoActive);
+    const same = act.filter((t) => t.macro === macro);
+    const pool = same.length ? same : act;
+    const e = pool.reduce((mx, t) => { const x = cdEnd(t.start, t.dur); return x > mx ? x : mx; }, '');
+    return e ? cdNextWork(cdAdd(e, 1)) : cdNextWork(crono.startDate);
+  };
+  const addItemTask = (it) => {
+    const ex = linked.get(String(it.id));
+    if (ex) { patchTask(ex.id, { hidden: false }); return; }
+    const macro = it.section || it.macro || 'Voci varie';
+    updateTasks((ts) => [...ts, { id: `t${it.id}`, itemId: it.id, code: it.code || '', name: cronoItemName(it), macro, start: lastEndOf(macro), dur: 1, sup: 0, al: false, buf: null, ordered: false, manual: false, inComputo: true }]);
+  };
+  const addManual = () => {
+    const name = prompt('Nome della lavorazione (es. Pulizie finali, Sopralluogo ASL):');
+    if (!name || !name.trim()) return;
+    const id = `m${Date.now().toString(36)}`;
+    updateTasks((ts) => [...ts, { id, itemId: null, code: '', name: name.trim(), macro: 'Altre lavorazioni', start: lastEndOf('Altre lavorazioni'), dur: 1, sup: 0, al: false, buf: null, ordered: false, manual: true, inComputo: true }]);
+  };
+  const changeStartDate = (v) => {
+    if (!cdValid(v)) return;
+    const act = crono.tasks.filter(cronoActive);
+    if (!act.length) { onChange({ startDate: v }); return; }
+    const first = act.reduce((m, t) => (t.start < m ? t.start : m), act[0].start);
+    const delta = cdDiff(first, cdNextWork(v));
+    if (delta === 0) { onChange({ startDate: v }); return; }
+    if (!confirm(`Spostare tutte le lavorazioni di ${Math.abs(delta)} giorni ${delta > 0 ? 'in avanti' : 'indietro'}, mantenendo la sequenza?`)) { onChange({ startDate: v }); return; }
+    onChange({ startDate: v, tasks: crono.tasks.map((t) => ({ ...t, start: cdNextWork(cdAdd(t.start, delta)) })) });
+  };
+
+  // ---- trascinamento (Gantt: per pixel; calendario: giorno sotto il puntatore) ----
+  const dayAt = (e) => { const el = document.elementsFromPoint(e.clientX, e.clientY).find((x) => x.dataset && x.dataset.cdate); return el ? el.dataset.cdate : null; };
+  const startDrag = (e, t, mode) => {
+    if (e.button !== undefined && e.button !== 0) return;
+    e.preventDefault(); e.stopPropagation();
+    const kind = e.target.dataset && e.target.dataset.h ? e.target.dataset.h : 'm';
+    const st = { id: t.id, mode, kind, x0: e.clientX, start0: t.start, end0: cdEnd(t.start, t.dur), dur0: t.dur, grab: mode === 'cal' ? dayAt(e) : null, moved: false, cur: { id: t.id, start: t.start, dur: t.dur } };
+    dragRef.current = st;
+    const move = (ev) => {
+      const s = dragRef.current; if (!s) return;
+      let delta;
+      if (s.mode === 'gantt') delta = Math.round((ev.clientX - s.x0) / zoom);
+      else { const d = dayAt(ev); if (!d || !s.grab) return; delta = cdDiff(s.grab, d); }
+      let start = s.start0; let dur = s.dur0;
+      if (s.kind === 'm') start = cdNextWork(cdAdd(s.start0, delta));
+      else if (s.kind === 'r') { let ne = cdAdd(s.end0, delta); if (ne < s.start0) ne = s.start0; dur = cdWorkBetween(s.start0, ne); }
+      else { let ns = cdNextWork(cdAdd(s.start0, delta)); if (ns > s.end0) ns = s.end0; start = ns; dur = cdWorkBetween(ns, s.end0); }
+      if (start !== s.cur.start || dur !== s.cur.dur) { s.moved = true; s.cur = { id: s.id, start, dur }; setDrag(s.cur); }
+    };
+    const up = () => {
+      window.removeEventListener('pointermove', move); window.removeEventListener('pointerup', up); window.removeEventListener('pointercancel', up);
+      document.body.style.cursor = '';
+      const s = dragRef.current; dragRef.current = null; setDrag(null);
+      if (s && s.moved) patchTask(s.id, { start: s.cur.start, dur: s.cur.dur });
+      else if (s && s.kind === 'm') setModalTask(crono.tasks.find((x) => x.id === s.id) || null);
+    };
+    document.body.style.cursor = kind === 'm' ? 'grabbing' : 'ew-resize';
+    window.addEventListener('pointermove', move); window.addEventListener('pointerup', up); window.addEventListener('pointercancel', up);
+  };
+
+  // ---- dati comuni ----
+  const due = shown.map((t) => ({ t, o: cronoOrderInfo(t, defBuf, today) })).filter((x) => x.o && (x.o.k === 'late' || x.o.k === 'due'));
+  const withOrders = shown.filter((t) => Number(t.sup) > 0).map((t) => ({ t, o: cronoOrderInfo(t, defBuf, today) }));
+  const span = shown.length ? shown.reduce((acc, t) => { const e = cdEnd(t.start, t.dur); return { start: t.start < acc.start ? t.start : acc.start, end: e > acc.end ? e : acc.end }; }, { start: shown[0].start, end: cdEnd(shown[0].start, shown[0].dur) }) : null;
+  const macroNames = [...macroOrder.filter((m) => shown.some((t) => t.macro === m)), ...[...new Set(shown.map((t) => t.macro || 'Altre lavorazioni'))].filter((m) => !macroOrder.includes(m))];
+
+  React.useEffect(() => {
+    if (view !== 'gantt' || scrolledRef.current || !span || !ganttRef.current) return;
+    scrolledRef.current = true;
+    const min = ganttMin();
+    const target = today >= span.start && today <= span.end ? cdAdd(today, -3) : cdAdd(span.start, -3);
+    ganttRef.current.scrollLeft = Math.max(0, cdDiff(min, target) * zoom);
+  });
+
+  function ganttMin() {
+    let min = span ? span.start : today;
+    withOrders.forEach(({ o }) => { if (o && o.date < min) min = o.date; });
+    if (today < min) min = today;
+    return cdAdd(min, -cdDow(min) - 7);
+  }
+
+  const addEmail = () => {
+    const parts = emailDraft.split(/[\s,;]+/).map((s) => s.trim()).filter(Boolean);
+    if (!parts.length) return;
+    const bad = parts.filter((p) => !isEmailLike(p));
+    if (bad.length) { alert(`Indirizzo non valido: ${bad.join(', ')}`); return; }
+    const next = [...crono.alertEmails];
+    parts.forEach((p) => { if (!next.some((x) => x.toLowerCase() === p.toLowerCase())) next.push(p); });
+    onChange({ alertEmails: next });
+    setEmailDraft('');
+  };
+
+  const statusPill = (o) => <span style={{ ...cr.st[o.k], fontSize: 11.5, fontWeight: 700, borderRadius: 999, padding: '3px 10px', whiteSpace: 'nowrap' }}>{o.txt}</span>;
+
+  // ---------- Gantt ----------
+  const renderGantt = () => {
+    if (!shown.length) return null;
+    const W = zoom; const LW = 300;
+    const min = ganttMin();
+    const max = cdAdd(span.end, 21 - cdDow(span.end));
+    const days = cdDiff(min, max) + 1;
+    const dates = Array.from({ length: days }, (_, i) => cdAdd(min, i));
+    const months = [];
+    dates.forEach((s) => { const k = s.slice(0, 7); const last = months[months.length - 1]; if (!last || last.k !== k) months.push({ k, n: 1, s }); else last.n++; });
+    const todayX = cdDiff(min, today) * W + W / 2;
+    const bg = (
+      <div style={{ position: 'absolute', inset: 0, display: 'flex', pointerEvents: 'none' }}>
+        {dates.map((s) => <div key={s} style={{ width: W, flex: 'none', borderLeft: '1px solid #F5F1EB', background: cdIsWork(s) ? undefined : '#FAF6F1' }} />)}
+      </div>
+    );
+    const todayLine = today >= min && today <= max ? <div style={{ position: 'absolute', top: 0, bottom: 0, left: todayX, width: 2, background: C.maroon, zIndex: 3, pointerEvents: 'none' }} /> : null;
+    const leftCell = { position: 'sticky', left: 0, zIndex: 4, background: '#fff', borderRight: `1px solid ${C.paleGray}`, width: LW, flex: 'none' };
+    return (
+      <div ref={ganttRef} style={{ border: `1px solid ${C.paleGray}`, borderRadius: 12, overflow: 'auto', background: '#fff', maxHeight: 640 }}>
+        <div style={{ width: LW + days * W, position: 'relative' }}>
+          <div style={{ display: 'flex', position: 'sticky', top: 0, zIndex: 7, background: '#fff' }}>
+            <div style={{ ...leftCell, zIndex: 8, height: 52, display: 'flex', alignItems: 'flex-end', padding: '0 12px 6px', fontSize: 10.5, letterSpacing: '.08em', textTransform: 'uppercase', color: C.gray, fontWeight: 600, borderBottom: `1px solid ${C.paleGray}` }}>Lavorazione</div>
+            <div style={{ width: days * W, flex: 'none' }}>
+              <div style={{ display: 'flex', borderBottom: `1px solid ${C.paleGray}` }}>
+                {months.map((m) => <div key={m.k} style={{ width: m.n * W, flex: 'none', fontSize: 11.5, fontWeight: 600, padding: '5px 6px', borderLeft: `1px solid ${C.paleGray}`, whiteSpace: 'nowrap', overflow: 'hidden', color: C.midGray, textTransform: 'capitalize' }}>{cdMonthLabel(m.s)}</div>)}
+              </div>
+              <div style={{ display: 'flex', borderBottom: `1px solid ${C.paleGray}` }}>
+                {dates.map((s) => <div key={s} title={cdIsHoliday(s) ? 'Festivo' : undefined} style={{ width: W, flex: 'none', fontSize: 10, textAlign: 'center', padding: '4px 0', color: s === today ? '#fff' : C.gray, background: s === today ? C.maroon : (cdIsWork(s) ? undefined : '#F7F2EC'), fontWeight: s === today ? 700 : 400, borderLeft: '1px solid #F1ECE5' }}>{W >= 20 || cdDow(s) === 0 ? cdD(s).getUTCDate() : ''}</div>)}
+              </div>
+            </div>
+          </div>
+          {macroNames.map((macro) => {
+            const list = shown.filter((t) => (t.macro || 'Altre lavorazioni') === macro).sort((a, b) => a.start.localeCompare(b.start) || String(a.code).localeCompare(String(b.code)));
+            const col = colorOf(macro);
+            const cs = list.reduce((m, t) => (t.start < m ? t.start : m), list[0].start);
+            const ce = list.reduce((m, t) => { const e = cdEnd(t.start, t.dur); return e > m ? e : m; }, list[0].start);
+            const isCol = !!collapsed[macro];
+            return (
+              <React.Fragment key={macro}>
+                <div style={{ display: 'flex' }}>
+                  <div onClick={() => setCollapsed((c) => ({ ...c, [macro]: !c[macro] }))} style={{ ...leftCell, background: '#FAF7F2', height: 32, display: 'flex', alignItems: 'center', gap: 8, padding: '0 12px', fontSize: 11.5, fontWeight: 700, letterSpacing: '.05em', textTransform: 'uppercase', borderBottom: `1px solid ${C.paleGray}`, cursor: 'pointer', overflow: 'hidden', whiteSpace: 'nowrap' }}>
+                    <span style={{ width: 9, height: 9, borderRadius: '50%', background: col, flex: 'none' }} />
+                    <span>{isCol ? '▸' : '▾'}</span>
+                    <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>{macro}</span>
+                    <span style={{ fontWeight: 500, letterSpacing: 0, textTransform: 'none', color: C.gray }}>· {list.length}</span>
+                  </div>
+                  <div style={{ width: days * W, flex: 'none', position: 'relative', height: 32, background: '#FAF7F2', borderBottom: `1px solid ${C.paleGray}` }}>
+                    <div style={{ position: 'absolute', top: 10, height: 12, borderRadius: 4, opacity: 0.3, background: col, left: cdDiff(min, cs) * W, width: (cdDiff(cs, ce) + 1) * W }} />
+                    {todayLine}
+                  </div>
+                </div>
+                {!isCol && list.map((t) => {
+                  const end = cdEnd(t.start, t.dur);
+                  const o = cronoOrderInfo(t, defBuf, today);
+                  const bl = cdDiff(min, t.start) * W + 1; const bw = (cdDiff(t.start, end) + 1) * W - 2;
+                  const inside = bw >= t.name.length * 6.4 + 24;
+                  const canAl = Number(t.sup) > 0;
+                  return (
+                    <div key={t.id} style={{ display: 'flex' }}>
+                      <div style={{ ...leftCell, height: 40, display: 'flex', alignItems: 'center', gap: 7, padding: '0 8px 0 12px', borderBottom: '1px solid #F1ECE5', fontSize: 12.5, whiteSpace: 'nowrap', overflow: 'hidden' }}>
+                        <span style={{ fontSize: 11, fontWeight: 700, color: C.maroon, width: 54, flex: 'none', overflow: 'hidden', textOverflow: 'ellipsis' }}>{t.code || (t.manual ? '—' : '')}</span>
+                        <button onClick={() => setModalTask(t)} title={t.name} style={{ flex: 1, minWidth: 0, background: 'none', border: 'none', padding: 0, textAlign: 'left', fontSize: 12.5, color: C.black, cursor: 'pointer', overflow: 'hidden', textOverflow: 'ellipsis', fontFamily: FONT }}>{t.name}</button>
+                        <span style={{ fontSize: 11, color: C.gray, flex: 'none' }}>{t.dur} gg</span>
+                        <button
+                          onClick={() => canAl && patchTask(t.id, { al: !t.al })}
+                          disabled={!canAl}
+                          title={canAl ? `Avviso d'ordine ${t.al ? 'acceso' : 'spento'} (fornitura ${t.sup} gg)` : 'Nessun tempo di fornitura: aprite la lavorazione per inserirlo'}
+                          style={{ border: 'none', background: 'none', cursor: canAl ? 'pointer' : 'default', fontSize: 15, padding: '2px 3px', opacity: canAl ? (t.al ? 1 : 0.3) : 0.12, filter: t.al && canAl ? 'none' : 'grayscale(1)', flex: 'none' }}
+                        >🔔</button>
+                      </div>
+                      <div style={{ width: days * W, flex: 'none', position: 'relative', height: 40, borderBottom: '1px solid #F1ECE5' }}>
+                        {bg}
+                        {o && (() => {
+                          const ox = cdDiff(min, o.date) * W;
+                          return (
+                            <>
+                              <div style={{ position: 'absolute', top: 19, height: 0, borderTop: `2px dashed ${o.col}`, opacity: 0.55, left: ox + W / 2, width: Math.max(0, bl - ox - W / 2) }} />
+                              <div title={`Ordinare ${t.name} entro ${cdFmtLong(o.date)} — fornitura ${t.sup} gg + margine ${o.buf} gg · ${o.txt}`} style={{ position: 'absolute', top: 12, left: ox + W / 2 - 8, width: 16, height: 16, transform: 'rotate(45deg)', borderRadius: 3, background: o.col, border: '2px solid #fff', boxShadow: '0 0 0 1px rgba(0,0,0,.12)', zIndex: 2, cursor: 'help' }} />
+                            </>
+                          );
+                        })()}
+                        <div
+                          onPointerDown={(e) => startDrag(e, t, 'gantt')}
+                          title={`${t.name}\n${cdFmt(t.start)} → ${cdFmt(end)} · ${t.dur} giorni lavorativi\nTrascinate per spostare, tirate i bordi per cambiare la durata, cliccate per i dettagli`}
+                          style={{ position: 'absolute', top: 8, height: 24, left: bl, width: bw, borderRadius: 7, background: col, color: '#fff', fontSize: 11.5, fontWeight: 600, display: 'flex', alignItems: 'center', padding: '0 11px', whiteSpace: 'nowrap', overflow: 'hidden', cursor: 'grab', userSelect: 'none', touchAction: 'none', zIndex: 2, boxShadow: drag && drag.id === t.id ? '0 0 0 3px rgba(0,0,0,.15)' : 'none' }}
+                        >
+                          <span data-h="l" style={{ position: 'absolute', left: 0, top: 0, bottom: 0, width: 9, cursor: 'ew-resize' }} />
+                          {inside ? t.name : ''}
+                          <span data-h="r" style={{ position: 'absolute', right: 0, top: 0, bottom: 0, width: 9, cursor: 'ew-resize' }} />
+                        </div>
+                        {!inside && <div style={{ position: 'absolute', top: 12, left: bl + bw + 6, fontSize: 11.5, fontWeight: 600, color: '#4A433F', whiteSpace: 'nowrap', pointerEvents: 'none', zIndex: 1 }}>{t.name}</div>}
+                        {todayLine}
+                      </div>
+                    </div>
+                  );
+                })}
+              </React.Fragment>
+            );
+          })}
+        </div>
+      </div>
+    );
+  };
+
+  // ---------- Calendario mensile ----------
+  const renderCal = () => {
+    const month = calMonth || (span ? (today >= span.start && today <= span.end ? today : span.start).slice(0, 7) : today.slice(0, 7));
+    const first = `${month}-01`;
+    const lastDay = cdAdd(cdS(new Date(Date.UTC(Number(month.slice(0, 4)), Number(month.slice(5, 7)), 1))), -1);
+    const weeks = [];
+    for (let ws = cdAdd(first, -cdDow(first)); ws <= lastDay; ws = cdAdd(ws, 7)) weeks.push(ws);
+    const shiftMonth = (n) => { const d = cdD(first); d.setUTCMonth(d.getUTCMonth() + n); setCalMonth(cdS(d).slice(0, 7)); };
+    return (
+      <div>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginBottom: 10 }}>
+          <button onClick={() => shiftMonth(-1)} style={cr.btnSm}>‹</button>
+          <b style={{ fontSize: 19, minWidth: 180, textTransform: 'capitalize', textAlign: 'center' }}>{cdMonthLabel(first)}</b>
+          <button onClick={() => shiftMonth(1)} style={cr.btnSm}>›</button>
+          <button onClick={() => setCalMonth(today.slice(0, 7))} style={cr.btnSm}>Oggi</button>
+        </div>
+        <div style={{ border: `1px solid ${C.paleGray}`, borderRadius: 12, overflow: 'hidden', background: '#fff' }}>
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(7, 1fr)', background: '#FAF7F2', borderBottom: `1px solid ${C.paleGray}` }}>
+            {['Lun', 'Mar', 'Mer', 'Gio', 'Ven', 'Sab', 'Dom'].map((d) => <div key={d} style={{ fontSize: 11, letterSpacing: '.08em', textTransform: 'uppercase', color: C.gray, fontWeight: 600, padding: '7px 8px' }}>{d}</div>)}
+          </div>
+          {weeks.map((ws) => {
+            const we = cdAdd(ws, 6);
+            const segs = [];
+            shown.forEach((t) => { const e = cdEnd(t.start, t.dur); if (e < ws || t.start > we) return; const a = t.start < ws ? ws : t.start; const b = e > we ? we : e; segs.push({ t, c0: cdDiff(ws, a), c1: cdDiff(ws, b), cl: t.start < ws, crr: e > we }); });
+            segs.sort((x, y) => x.c0 - y.c0 || (y.c1 - y.c0) - (x.c1 - x.c0));
+            const lanes = []; segs.forEach((s) => { let l = 0; while (lanes[l] !== undefined && lanes[l] >= s.c0) l++; lanes[l] = s.c1; s.l = l; });
+            const ords = withOrders.filter(({ o }) => o && o.date >= ws && o.date <= we).map(({ t, o }) => ({ t, o, c: cdDiff(ws, o.date) }));
+            const perDay = {}; ords.forEach((x) => { x.r = perDay[x.c] = (perDay[x.c] || 0) + 1; });
+            const maxOrd = Math.max(0, ...Object.values(perDay));
+            const H = 30 + maxOrd * 20 + Math.max(1, lanes.length) * 25 + 8;
+            return (
+              <div key={ws} style={{ position: 'relative', height: H, borderBottom: `1px solid ${C.paleGray}` }}>
+                <div style={{ position: 'absolute', inset: 0, display: 'grid', gridTemplateColumns: 'repeat(7, 1fr)' }}>
+                  {Array.from({ length: 7 }, (_, i) => cdAdd(ws, i)).map((s, i) => (
+                    <div key={s} data-cdate={s} style={{ borderLeft: i ? '1px solid #F1ECE5' : 'none', padding: '5px 7px', fontSize: 12, color: s.slice(0, 7) !== month ? '#C9C0B6' : C.midGray, background: cdIsWork(s) ? undefined : '#FAF6F1' }}>
+                      <span style={s === today ? { background: C.maroon, color: '#fff', borderRadius: 999, padding: '1px 7px', fontWeight: 700 } : undefined}>{cdD(s).getUTCDate()}</span>
+                      {cdIsHoliday(s) && <span style={{ fontSize: 10, color: C.gray, marginLeft: 5 }}>festivo</span>}
+                    </div>
+                  ))}
+                </div>
+                {ords.map(({ t, o, c, r }) => (
+                  <div key={`o${t.id}`} title={`Ordinare ${t.name} — ${o.txt}`} style={{ position: 'absolute', left: `calc(${c} * 100% / 7 + 4px)`, width: 'calc(100% / 7 - 8px)', top: 8 + r * 20, fontSize: 10.5, fontWeight: 700, borderRadius: 5, padding: '1px 6px', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', ...cr.st[o.k], pointerEvents: 'auto' }}>◆ Ordinare {t.name}</div>
+                ))}
+                {segs.map((s) => (
+                  <div
+                    key={s.t.id}
+                    onPointerDown={(e) => startDrag(e, s.t, 'cal')}
+                    title={`${s.t.name} · ${cdFmt(s.t.start)} → ${cdFmt(cdEnd(s.t.start, s.t.dur))}`}
+                    style={{ position: 'absolute', left: `calc(${s.c0} * 100% / 7 + 3px)`, width: `calc(${s.c1 - s.c0 + 1} * 100% / 7 - 6px)`, top: 30 + maxOrd * 20 + s.l * 25, height: 21, borderRadius: `${s.cl ? 0 : 6}px ${s.crr ? 0 : 6}px ${s.crr ? 0 : 6}px ${s.cl ? 0 : 6}px`, background: colorOf(s.t.macro || 'Altre lavorazioni'), color: '#fff', fontSize: 11, fontWeight: 600, padding: '0 9px', display: 'flex', alignItems: 'center', whiteSpace: 'nowrap', overflow: 'hidden', cursor: 'grab', userSelect: 'none', touchAction: 'none' }}
+                  >
+                    {!s.cl && <span data-h="l" style={{ position: 'absolute', left: 0, top: 0, bottom: 0, width: 8, cursor: 'ew-resize' }} />}
+                    {s.t.name}
+                    {!s.crr && <span data-h="r" style={{ position: 'absolute', right: 0, top: 0, bottom: 0, width: 8, cursor: 'ew-resize' }} />}
+                  </div>
+                ))}
+              </div>
+            );
+          })}
+        </div>
+      </div>
+    );
+  };
+
+  return (
+    <div>
+      <div style={{ display: 'flex', gap: 12, alignItems: 'flex-end', flexWrap: 'wrap', marginBottom: 12 }}>
+        <div><label style={cr.label}>Inizio lavori</label><input type="date" value={crono.startDate} onChange={(e) => changeStartDate(e.target.value)} style={cr.input} /></div>
+        {revisions.length > 1 && (
+          <div>
+            <label style={cr.label}>Computo di riferimento</label>
+            <select value={crono.refRevisionId ?? ''} onChange={(e) => onChange({ refRevisionId: e.target.value === '' ? null : e.target.value })} style={{ ...cr.input, maxWidth: 280 }}>
+              <option value="">Ultima revisione ({revisions[revisions.length - 1]?.customName || revisions[revisions.length - 1]?.label})</option>
+              {[...revisions].reverse().map((r) => <option key={r.id} value={r.id}>{r.customName ? `${r.customName} · ` : ''}{r.label} — {r.status}</option>)}
+            </select>
+          </div>
+        )}
+        <div>
+          <label style={cr.label}>Vista</label>
+          <div style={{ display: 'inline-flex', background: '#EFE9E1', borderRadius: 999, padding: 3 }}>
+            <button onClick={() => { scrolledRef.current = false; setView('gantt'); }} style={crSeg(view === 'gantt')}>Gantt</button>
+            <button onClick={() => setView('cal')} style={crSeg(view === 'cal')}>Calendario</button>
+          </div>
+        </div>
+        {view === 'gantt' && (
+          <div>
+            <label style={cr.label}>Scala</label>
+            <div style={{ display: 'inline-flex', background: '#EFE9E1', borderRadius: 999, padding: 3 }}>
+              <button onClick={() => setZoom(26)} style={crSeg(zoom === 26)}>Giorni</button>
+              <button onClick={() => setZoom(12)} style={crSeg(zoom === 12)}>Settimane</button>
+            </div>
+          </div>
+        )}
+        <div style={{ flex: 1 }} />
+        {span && <div style={{ fontSize: 12.5, color: C.gray, textAlign: 'right', lineHeight: 1.45 }}>Lavori dal <b style={{ color: C.black }}>{cdFmt(span.start)}</b> al <b style={{ color: C.black }}>{cdFmt(span.end)}</b><br />{cdWorkBetween(span.start, span.end)} giorni lavorativi</div>}
+        <button onClick={addManual} style={cr.btn}>+ Lavorazione manuale</button>
+      </div>
+
+      {due.length > 0 && (
+        <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap', borderRadius: 12, padding: '10px 14px', marginBottom: 12, fontSize: 13.5, background: '#FBEDEB', border: '1px solid #F0CFCB', color: '#7A2A22' }}>
+          ⚠ <b>{due.length} {due.length === 1 ? 'ordine da fare' : 'ordini da fare'}</b> entro 7 giorni o in ritardo:
+          {due.map(({ t, o }) => <button key={t.id} onClick={() => setModalTask(t)} style={{ background: '#fff', border: '1px solid #F0CFCB', borderRadius: 999, padding: '3px 10px', fontSize: 12.5, cursor: 'pointer', color: '#7A2A22', fontFamily: FONT }}>{t.name} · {o.txt.toLowerCase()}</button>)}
+        </div>
+      )}
+
+      {!shown.length ? (
+        <div style={{ border: `1px dashed ${C.lightGray}`, borderRadius: 12, padding: 18, fontSize: 13.5, color: C.midGray, lineHeight: 1.55 }}>
+          Nessuna lavorazione ancora. Le lavorazioni si creano da sole per le voci del computo che nel <b>listino</b> hanno una <b>durata lavorazione</b> (Listino prezzi → ✎ sulla voce → Tempistiche di cantiere). Potete anche aggiungerle dall'elenco «Voci senza lavorazione» qui sotto, o con «+ Lavorazione manuale».
+        </div>
+      ) : view === 'gantt' ? renderGantt() : renderCal()}
+
+      {shown.length > 0 && (
+        <div style={{ display: 'flex', gap: 16, flexWrap: 'wrap', fontSize: 12, color: C.midGray, marginTop: 10, alignItems: 'center' }}>
+          <span>Trascinate una barra per spostarla, i bordi per cambiare la durata; cliccatela per i dettagli. Sabato, domenica e festivi non si contano.</span>
+          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}><i style={{ width: 10, height: 10, transform: 'rotate(45deg)', borderRadius: 2, background: '#B42318', display: 'inline-block' }} /> da ordinare</span>
+          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}><i style={{ width: 10, height: 10, transform: 'rotate(45deg)', borderRadius: 2, background: '#8B8178', display: 'inline-block' }} /> più avanti</span>
+          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}><i style={{ width: 10, height: 10, transform: 'rotate(45deg)', borderRadius: 2, background: '#2F7A4E', display: 'inline-block' }} /> ordinato</span>
+        </div>
+      )}
+
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(320px, 1fr))', gap: 14, marginTop: 16 }}>
+        <div style={{ border: `1px solid ${C.paleGray}`, borderRadius: 12, padding: 14, background: '#fff' }}>
+          <p style={{ fontWeight: 700, fontSize: 15, margin: '0 0 2px' }}>Ordini da fare</p>
+          <p style={{ fontSize: 12, color: C.gray, margin: '0 0 8px' }}>Lavorazioni con tempo di fornitura. Margine predefinito dello studio: {defBuf} giorni.</p>
+          {withOrders.length === 0 ? (
+            <p style={{ fontSize: 13, color: C.gray, margin: 0 }}>Nessuna lavorazione con tempo di fornitura.</p>
+          ) : withOrders.sort((a, b) => (a.o?.date || '9999').localeCompare(b.o?.date || '9999')).map(({ t, o }) => (
+            <div key={t.id} style={{ display: 'flex', gap: 8, alignItems: 'center', padding: '10px 0', borderTop: '1px solid #F1ECE5', flexWrap: 'wrap' }}>
+              <div style={{ flex: '1 1 100%', minWidth: 0 }}>
+                <div style={{ fontSize: 13.5, fontWeight: 600 }}>{t.name} {t.code && <span style={{ color: C.maroon, fontSize: 11.5, marginLeft: 4 }}>{t.code}</span>}</div>
+                <div style={{ fontSize: 12, color: C.gray, marginTop: 2 }}>{o ? <>Ordinare entro <b style={{ color: C.black }}>{cdFmtLong(o.date)}</b> · </> : null}fornitura {t.sup} gg · inizio {cdFmtLong(t.start)}</div>
+              </div>
+              {o ? statusPill(o) : <span style={{ ...cr.st.later, fontSize: 11.5, fontWeight: 700, borderRadius: 999, padding: '3px 10px' }}>Avviso spento</span>}
+              {o && <button onClick={() => patchTask(t.id, { ordered: !t.ordered, orderedAt: !t.ordered ? new Date().toISOString() : null })} style={cr.btnSm}>{t.ordered ? 'Annulla «ordinato»' : '✓ Ordinato'}</button>}
+              <button onClick={() => patchTask(t.id, { al: !t.al })} style={cr.btnSm}>{t.al ? '🔕 Spegni' : '🔔 Accendi'}</button>
+            </div>
+          ))}
+        </div>
+        <div style={{ border: `1px solid ${C.paleGray}`, borderRadius: 12, padding: 14, background: '#fff' }}>
+          <p style={{ fontWeight: 700, fontSize: 15, margin: '0 0 2px' }}>Email per gli avvisi d'ordine</p>
+          <p style={{ fontSize: 12, color: C.gray, margin: '0 0 10px', lineHeight: 1.45 }}>Indirizzi che riceveranno gli avvisi di questo progetto (anche esterni allo studio). L'invio automatico delle email si attiverà quando sarà pronto il servizio della suite: intanto gli avvisi compaiono in Quant.</p>
+          <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginBottom: 10 }}>
+            {crono.alertEmails.length === 0 && <span style={{ fontSize: 13, color: C.gray }}>Nessun indirizzo.</span>}
+            {crono.alertEmails.map((em) => (
+              <span key={em} style={{ display: 'inline-flex', alignItems: 'center', gap: 6, background: '#F4EFE8', borderRadius: 999, padding: '4px 6px 4px 12px', fontSize: 13 }}>
+                {em}
+                <button onClick={() => onChange({ alertEmails: crono.alertEmails.filter((x) => x !== em) })} title="Rimuovi" style={{ border: 'none', background: '#fff', borderRadius: 999, width: 20, height: 20, cursor: 'pointer', fontSize: 12, lineHeight: '20px', padding: 0 }}>✕</button>
+              </span>
+            ))}
+          </div>
+          <div style={{ display: 'flex', gap: 8 }}>
+            <input value={emailDraft} onChange={(e) => setEmailDraft(e.target.value)} onKeyDown={(e) => { if (e.key === 'Enter') addEmail(); }} placeholder="nome@esempio.it" type="email" style={{ ...cr.input, flex: 1, minWidth: 0 }} />
+            <button onClick={addEmail} style={{ ...cr.btn, background: C.maroon, color: '#fff', border: 'none' }}>Aggiungi</button>
+          </div>
+        </div>
+      </div>
+
+      {noTiming.length > 0 && (
+        <div style={{ marginTop: 14, border: `1px solid ${C.paleGray}`, borderRadius: 12, background: '#fff' }}>
+          <button onClick={() => setShowNoTiming((v) => !v)} style={{ width: '100%', textAlign: 'left', background: 'none', border: 'none', padding: '12px 14px', fontSize: 14, fontWeight: 600, cursor: 'pointer', color: C.black, fontFamily: FONT }}>
+            {showNoTiming ? '▾' : '▸'} Voci senza lavorazione ({noTiming.length}) <span style={{ fontWeight: 400, color: C.gray, fontSize: 12.5 }}>— senza durata nel listino o tolte a mano</span>
+          </button>
+          {showNoTiming && (
+            <div style={{ padding: '0 14px 10px' }}>
+              {noTiming.map((it) => (
+                <div key={it.id} style={{ display: 'flex', gap: 10, alignItems: 'center', padding: '7px 0', borderTop: '1px solid #F1ECE5', fontSize: 13 }}>
+                  <span style={{ color: C.maroon, fontWeight: 700, fontSize: 11.5, width: 64, flex: 'none' }}>{it.code}</span>
+                  <span style={{ flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{cronoItemName(it)}</span>
+                  <span style={{ fontSize: 12, color: C.gray, flex: 'none' }}>{it.section || it.macro}</span>
+                  <button onClick={() => addItemTask(it)} style={cr.btnSm}>+ Al cronoprogramma</button>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      {modalTask && (
+        <CronoTaskModal
+          task={modalTask}
+          defBuf={defBuf}
+          onClose={() => setModalTask(null)}
+          onSave={(patch) => patchTask(modalTask.id, patch)}
+          onRemove={() => (modalTask.manual ? updateTasks((ts) => ts.filter((x) => x.id !== modalTask.id)) : patchTask(modalTask.id, { hidden: true }))}
+        />
+      )}
+    </div>
+  );
+}
+
+// Riquadro della dashboard: ordini da fare (in ritardo o entro 7 giorni) in tutti i progetti.
+function DashOrdiniDaFare({ projects, defBuf, onOpenProject }) {
+  const rows = [];
+  (projects || []).forEach((p) => cronoDueOrders(p, defBuf).forEach((x) => rows.push({ p, ...x })));
+  rows.sort((a, b) => a.o.date.localeCompare(b.o.date));
+  if (!rows.length) return null;
+  return (
+    <div style={{ ...DASH.card, padding: '20px 22px', marginBottom: 18, borderColor: '#F0CFCB' }}>
+      <h3 style={{ ...DASH.h3, fontSize: 23 }}>ORDINI DA FARE<span style={DASH.tag2}>in ritardo o entro 7 giorni · {rows.length}</span></h3>
+      <div style={{ marginTop: 10 }}>
+        {rows.slice(0, 8).map(({ p, t, o }) => (
+          <div key={`${p.id}-${t.id}`} onClick={() => onOpenProject && onOpenProject(p)} style={{ ...DASH.li, cursor: 'pointer' }}>
+            <span style={{ width: 10, height: 10, transform: 'rotate(45deg)', borderRadius: 2, background: o.col, flex: 'none' }} />
+            <div style={{ flex: 1, minWidth: 0 }}>
+              <div style={{ fontWeight: 400, color: '#2B2321' }}>{t.name}</div>
+              <div style={{ fontSize: 12, color: '#8B8178' }}>{p.name} · ordinare entro {cdFmt(o.date)} · fornitura {t.sup} gg</div>
+            </div>
+            <span style={{ ...DASH.pill, ...cr.st[o.k] }}>{o.txt}</span>
+          </div>
+        ))}
+        {rows.length > 8 && <p style={{ fontSize: 12.5, color: '#8B8178', margin: '8px 0 0' }}>…e altri {rows.length - 8}.</p>}
+      </div>
+    </div>
+  );
+}
+
+function ProjectDetailPage({ project, onBack, onUpdateProject, listini, onUpdateListini, fornitoriCatalog, initialRevisionId, requestPdf, onOpenRilievo, profile, studioSettings }) {
   const revisions = project.revisions;
   // Identità di chi sta leggendo/modificando ora, per i segnalibri personali nel computo: una persona per
   // voce (email se disponibile, altrimenti il nome) così lo stesso nome digitato due volte non si confonde
@@ -3863,11 +4591,27 @@ function ProjectDetailPage({ project, onBack, onUpdateProject, listini, onUpdate
   // che gli serve in quel momento, invece di scrollare dentro una colonna fissa divisa a metà.
   const [sidebarOpen, setSidebarOpen] = useState({ listino: true, fornitori: false });
   const toggleSidebarSection = (key) => setSidebarOpen((s) => ({ ...s, [key]: !s[key] }));
+  // Listino affiancato al computo solo se c'è spazio per entrambi (card 300px + computo almeno 560px).
+  // Prima le due colonne andavano a capo restringendo la finestra, ma la card del listino restava "sticky"
+  // in alto e copriva le voci del computo che le scorrevano sotto: non si vedevano né si potevano modificare.
+  // Ora si misura lo spazio reale (non la larghezza della finestra, che non tiene conto del menu laterale)
+  // e, se non basta, il listino diventa un blocco normale sopra il computo, con scorrimento interno.
+  const [catalogStacked, setCatalogStacked] = useState(false);
+  const catalogSplitObs = useRef(null);
+  const catalogSplitRef = useRef((el) => {
+    if (catalogSplitObs.current) { catalogSplitObs.current.disconnect(); catalogSplitObs.current = null; }
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver((entries) => {
+      const w = entries[0]?.contentRect?.width || el.clientWidth;
+      setCatalogStacked(w < 300 + 18 + 560);
+    });
+    ro.observe(el);
+    catalogSplitObs.current = ro;
+  }).current;
   const [dragOver, setDragOver] = useState(false);
   const [dragOverTarget, setDragOverTarget] = useState(null); // "macroName", "macroName|categoriaName" o "macroName|categoriaName|sottoName" evidenziato durante il drag
   const [showImportPdf, setShowImportPdf] = useState(false);
   const [voceComputoCtx, setVoceComputoCtx] = useState(null); // { macroName, categoriaName, sottoName, initialItem }
-  const [expandedCronoTask, setExpandedCronoTask] = useState(null); // id della lavorazione di cronoprogramma con l'editor dei collegamenti aperto
   const [expandedItems, setExpandedItems] = useState({}); // { [itemId]: true } — dettaglio misurazioni/note aperto
   const [voceSearch, setVoceSearch] = useState(''); // ricerca testuale fra le voci del computo aperto
   const [voceSearchIdx, setVoceSearchIdx] = useState(0); // indice del risultato attualmente "a fuoco" fra quelli trovati
@@ -4662,58 +5406,19 @@ function ProjectDetailPage({ project, onBack, onUpdateProject, listini, onUpdate
     onUpdateProject({ ...project, cantiereSal: { ...cantiereSal, [categoria]: { ...current, fatture } } });
   };
 
-  // --- Cronoprogramma: lavorazioni con data di inizio e durata, salvate su project.cronoprogramma =
-  // { startDate, tasks: [{id, name, color, startDay, durationDays, linkedCodes, manual}] }. startDay è
-  // l'offset in giorni da startDate (più semplice da ricalcolare che una data assoluta per ogni lavorazione).
-  // "Genera dal computo" propone una lavorazione per ogni categoria del computo APPROVATO (stesso riferimento
-  // di "Stati avanzamento pagamenti" qui sotto) che non ha già una lavorazione con lo stesso nome: non tocca
-  // mai quelle esistenti, per non perdere date spostate a mano quando il computo cambia.
-  const crono = project.cronoprogramma || { startDate: todayISO(), tasks: [] };
-  const updateCrono = (patch) => onUpdateProject({ ...project, cronoprogramma: { ...crono, ...patch } });
-  const nextCronoCursor = (tasks) => tasks.reduce((max, t) => Math.max(max, t.startDay + t.durationDays), 0);
-
-  const generateCronoFromComputo = () => {
-    const approved = latestApprovedRevision(project);
-    if (!approved) { alert('Nessuna revisione approvata: approva prima un computo (dalle Revisioni salvate qui sotto) per poter generare le lavorazioni.'); return; }
-    const suggestions = buildCronoSuggestions(approved);
-    const existingNames = new Set(crono.tasks.map((t) => t.name));
-    const toAdd = suggestions.filter((s) => !existingNames.has(s.name));
-    if (toAdd.length === 0) { alert('Tutte le categorie del computo approvato hanno già una lavorazione corrispondente nel cronoprogramma.'); return; }
-    let cursor = nextCronoCursor(crono.tasks);
-    const newTasks = toAdd.map((s) => {
-      const task = { id: Date.now() + Math.random(), name: s.name, color: s.color, startDay: cursor, durationDays: 5, linkedCodes: s.linkedCodes, manual: false };
-      cursor += 5;
-      return task;
-    });
-    updateCrono({ tasks: [...crono.tasks, ...newTasks] });
-  };
-
-  const addManualCronoTask = () => {
-    const name = prompt('Nome della lavorazione:');
-    if (!name) return;
-    const cursor = nextCronoCursor(crono.tasks);
-    const task = { id: Date.now() + Math.random(), name, color: C.midGray, startDay: cursor, durationDays: 5, linkedCodes: [], manual: true };
-    updateCrono({ tasks: [...crono.tasks, task] });
-  };
-
-  const updateCronoTask = (id, patch) => updateCrono({ tasks: crono.tasks.map((t) => (t.id === id ? { ...t, ...patch } : t)) });
-  const renameCronoTask = (id, currentName) => { const name = prompt('Nome lavorazione:', currentName); if (!name) return; updateCronoTask(id, { name }); };
-  const removeCronoTask = (id) => { if (confirm('Rimuovere questa lavorazione dal cronoprogramma?')) updateCrono({ tasks: crono.tasks.filter((t) => t.id !== id) }); };
-
-  const cronoLinkableCategories = (() => {
-    const ref = latestApprovedRevision(project) || revisions[revisions.length - 1];
-    return ref ? buildCronoSuggestions(ref) : [];
-  })();
-  const toggleCronoTaskCategoria = (id, categoria) => {
-    const task = crono.tasks.find((t) => t.id === id);
-    if (!task) return;
-    const linked = task.linkedCodes || [];
-    const allLinked = categoria.linkedCodes.every((c) => linked.includes(c));
-    const next = allLinked
-      ? linked.filter((c) => !categoria.linkedCodes.includes(c))
-      : [...new Set([...linked, ...categoria.linkedCodes])];
-    updateCronoTask(id, { linkedCodes: next });
-  };
+  // --- Cronoprogramma di cantiere (vedi CronoCantiere): le lavorazioni seguono il computo di riferimento.
+  // Ad ogni cambio del computo (voci aggiunte/tolte) o delle tempistiche nel listino si riallineano da sole;
+  // syncCronoTasks restituisce null se non c'è niente da cambiare, così non si salva a vuoto.
+  const cronoDefBuf = cronoMargin(studioSettings);
+  const cronoNorm = normalizeCrono(project);
+  const cronoRef = cronoRefRevision(project, cronoNorm);
+  const cronoTiming = React.useMemo(() => listinoTimingMap(listini), [listini]);
+  const updateCrono = (patch) => onUpdateProject({ ...project, cronoprogramma: { ...normalizeCrono(project), ...patch } });
+  React.useEffect(() => {
+    const next = syncCronoTasks(cronoNorm, cronoRef, cronoTiming);
+    if (next) updateCrono({ tasks: next });
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [cronoRef, cronoTiming, project.cronoprogramma]);
 
   const headerField = (label, field, placeholder, type = 'text') => (
     <div>
@@ -4971,7 +5676,7 @@ function ProjectDetailPage({ project, onBack, onUpdateProject, listini, onUpdate
             )}
           </div>
 
-          <div style={{ display: 'flex', gap: 18, alignItems: 'flex-start', flexWrap: 'wrap' }}>
+          <div ref={catalogSplitRef} className={`catalog-split${catalogStacked ? ' stacked' : ''}`} style={{ display: 'flex', gap: 18, alignItems: catalogStacked ? 'stretch' : 'flex-start', flexDirection: catalogStacked ? 'column' : 'row', flexWrap: 'nowrap' }}>
             <div className="listino-catalog-card" style={{ ...card, width: 300, maxWidth: '100%', flexShrink: 0, border: `2px solid ${C.maroon}`, position: 'sticky', top: 'calc(var(--header-h, 68px) + 12px)', alignSelf: 'flex-start', maxHeight: 'calc(100vh - var(--header-h, 68px) - 24px)', display: 'flex', flexDirection: 'column', gap: 10 }}>
               <div style={{ display: 'flex', flexDirection: 'column', flex: sidebarOpen.listino ? 1 : '0 0 auto', minHeight: sidebarOpen.listino ? 60 : 'auto', overflow: 'hidden' }}>
                 <div onClick={() => toggleSidebarSection('listino')} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', cursor: 'pointer', flexShrink: 0 }}>
@@ -4983,7 +5688,7 @@ function ProjectDetailPage({ project, onBack, onUpdateProject, listini, onUpdate
                     <select value={listinoId} onChange={(e) => setListinoId(Number(e.target.value))} style={{ width: '100%', fontSize: 12, padding: '8px 10px', borderRadius: 8, border: `1px solid ${C.paleGray}`, margin: '6px 0 10px', flexShrink: 0 }}>
                       {listini.map((l) => <option key={l.id} value={l.id}>{l.name}</option>)}
                     </select>
-                    <p style={{ fontSize: 11, color: C.gray, margin: '0 0 10px', flexShrink: 0 }}>Apri le categorie per trovare la voce giusta: trascinala nel computo a destra, oppure tocca + per aggiungerla subito (utile su tablet e smartphone).</p>
+                    <p style={{ fontSize: 11, color: C.gray, margin: '0 0 10px', flexShrink: 0 }}>Apri le categorie per trovare la voce giusta: trascinala nel computo {catalogStacked ? 'qui sotto' : 'a destra'}, oppure tocca + per aggiungerla subito (utile su tablet e smartphone).</p>
                     {onUpdateListini && (
                       <button onClick={() => setListinoVoceModal({ mode: 'new' })} disabled={listinoLocations.length === 0} title={listinoLocations.length === 0 ? 'Crea prima almeno una sottocategoria nel listino' : ''} style={{ alignSelf: 'flex-start', border: `1px solid ${C.maroon}`, background: C.white, color: C.maroon, borderRadius: 999, padding: '7px 14px', fontSize: 12, fontWeight: 500, cursor: listinoLocations.length === 0 ? 'default' : 'pointer', fontFamily: FONT, margin: '0 0 10px', flexShrink: 0, opacity: listinoLocations.length === 0 ? 0.5 : 1 }}>+ Nuova voce di listino</button>
                     )}
@@ -5012,7 +5717,7 @@ function ProjectDetailPage({ project, onBack, onUpdateProject, listini, onUpdate
               </div>
             </div>
 
-            <div style={{ flex: 1, minWidth: 320 }}>
+            <div style={{ flex: catalogStacked ? '0 0 auto' : '1 1 0', minWidth: 0, width: catalogStacked ? '100%' : undefined }}>
               <ComputoPartiBar
                 parti={parti}
                 activeParte={parteFilterOn ? activeParte : '__all__'}
@@ -5737,103 +6442,13 @@ function ProjectDetailPage({ project, onBack, onUpdateProject, listini, onUpdate
       })()}
 
       <div style={{ ...card, marginBottom: 18 }}>
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12, flexWrap: 'wrap', gap: 10 }}>
-          <div>
-            <p style={{ fontWeight: 700, fontSize: 18, margin: 0, color: C.black, fontFamily: FONT }}>Cronoprogramma</p>
-            <p style={{ fontSize: 11, color: C.gray, margin: '2px 0 0' }}>
-              Lavorazioni di cantiere con data di inizio e durata. "Genera dal computo" propone una lavorazione per ogni categoria del computo approvato, già collegata alle sue voci — modificabile e integrabile a mano.
-            </p>
-          </div>
-          <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
-            <div>
-              <label style={{ fontSize: 10, color: C.gray, display: 'block', marginBottom: 2 }}>Inizio lavori</label>
-              <input type="date" value={crono.startDate} onChange={(e) => updateCrono({ startDate: e.target.value })} style={{ fontSize: 12, padding: '7px 8px', borderRadius: 8, border: `1px solid ${C.paleGray}` }} />
-            </div>
-            <button onClick={generateCronoFromComputo} style={{ background: C.maroon, color: C.white, border: 'none', borderRadius: 999, padding: '9px 14px', fontSize: 12, fontWeight: 600, cursor: 'pointer' }}>Genera dal computo</button>
-            <button onClick={addManualCronoTask} style={{ background: C.white, border: `1px solid ${C.paleGray}`, borderRadius: 999, padding: '9px 14px', fontSize: 12, fontWeight: 600, color: C.black, cursor: 'pointer' }}>+ Lavorazione manuale</button>
-          </div>
+        <div style={{ marginBottom: 12 }}>
+          <p style={{ fontWeight: 700, fontSize: 18, margin: 0, color: C.black, fontFamily: FONT }}>Cronoprogramma di cantiere</p>
+          <p style={{ fontSize: 12, color: C.gray, margin: '2px 0 0' }}>
+            Una lavorazione per ogni voce del computo che nel listino ha una durata: entrano da sole quando aggiungete le voci. Gli avvisi d'ordine arrivano dai tempi di fornitura del listino.
+          </p>
         </div>
-
-        {crono.tasks.length === 0 ? (
-          <p style={{ fontSize: 12, color: C.gray, margin: 0 }}>Nessuna lavorazione ancora. Genera il cronoprogramma dal computo approvato, oppure aggiungine una a mano.</p>
-        ) : (() => {
-          const maxDay = Math.max(14, ...crono.tasks.map((t) => t.startDay + t.durationDays)) + 2;
-          const todayOffset = daysBetweenISO(crono.startDate, todayISO());
-          const weekMarks = [];
-          for (let d = 0; d <= maxDay; d += 7) weekMarks.push(d);
-          return (
-            <div>
-              <div style={{ position: 'relative', height: 18, marginBottom: 4, marginLeft: 180 }}>
-                {weekMarks.map((d) => (
-                  <span key={d} style={{ position: 'absolute', left: `${(d / maxDay) * 100}%`, fontSize: 10, color: C.gray, transform: 'translateX(-50%)' }}>
-                    {formatDateIT(addDaysISO(crono.startDate, d))}
-                  </span>
-                ))}
-              </div>
-              {crono.tasks.map((t) => {
-                const linkedCount = (t.linkedCodes || []).length;
-                const isExpanded = expandedCronoTask === t.id;
-                return (
-                  <div key={t.id} style={{ padding: '8px 0', borderTop: `1px solid ${C.paleGray}` }}>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
-                      <div style={{ width: 170, flexShrink: 0, display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
-                        <span style={{ width: 9, height: 9, borderRadius: 999, background: t.color, flexShrink: 0 }} />
-                        <button onClick={() => renameCronoTask(t.id, t.name)} title="Rinomina" style={{ background: 'none', border: 'none', padding: 0, textAlign: 'left', fontSize: 12, fontWeight: 600, color: C.black, cursor: 'pointer', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{t.name}</button>
-                      </div>
-                      <div style={{ flex: 1, minWidth: 120, position: 'relative', height: 22, background: C.surfaceSubtle, borderRadius: 6 }}>
-                        {todayOffset >= 0 && todayOffset <= maxDay && (
-                          <div style={{ position: 'absolute', left: `${(todayOffset / maxDay) * 100}%`, top: -2, bottom: -2, width: 1, background: C.maroon, opacity: 0.5 }} />
-                        )}
-                        <div
-                          title={`${formatDateIT(addDaysISO(crono.startDate, t.startDay))} → ${formatDateIT(addDaysISO(crono.startDate, t.startDay + t.durationDays))}`}
-                          style={{ position: 'absolute', left: `${(t.startDay / maxDay) * 100}%`, width: `${Math.max((t.durationDays / maxDay) * 100, 2)}%`, top: 2, bottom: 2, background: t.color, borderRadius: 4 }}
-                        />
-                      </div>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 4, flexShrink: 0 }}>
-                        <input type="number" min={0} value={t.startDay} onChange={(e) => updateCronoTask(t.id, { startDay: Math.max(0, Number(e.target.value) || 0) })} style={{ width: 46, fontSize: 11, padding: '4px 5px', borderRadius: 6, border: `1px solid ${C.paleGray}` }} title="Giorni dall'inizio lavori" />
-                        <span style={{ fontSize: 10, color: C.gray }}>×</span>
-                        <input type="number" min={1} value={t.durationDays} onChange={(e) => updateCronoTask(t.id, { durationDays: Math.max(1, Number(e.target.value) || 1) })} style={{ width: 46, fontSize: 11, padding: '4px 5px', borderRadius: 6, border: `1px solid ${C.paleGray}` }} title="Durata in giorni" />
-                        <span style={{ fontSize: 10, color: C.gray }}>gg</span>
-                      </div>
-                      <div style={{ display: 'flex', gap: 6, flexShrink: 0 }}>
-                        <button onClick={() => setExpandedCronoTask(isExpanded ? null : t.id)} style={rowBtnStyle}>{linkedCount > 0 ? `🔗 ${linkedCount}` : '🔗 Collega'}</button>
-                        <button onClick={() => removeCronoTask(t.id)} style={{ ...rowBtnStyle, color: C.maroon }}>🗑</button>
-                      </div>
-                    </div>
-                    {isExpanded && (
-                      <div style={{ marginTop: 8, marginLeft: 180, padding: 10, background: C.surfaceSubtle, borderRadius: 8 }}>
-                        <p style={{ fontSize: 11, color: C.gray, margin: '0 0 6px' }}>Voci del computo collegate a questa lavorazione (per categoria):</p>
-                        {cronoLinkableCategories.length === 0 ? (
-                          <p style={{ fontSize: 11, color: C.gray, margin: 0 }}>Il computo non ha ancora voci da collegare.</p>
-                        ) : (
-                          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
-                            {cronoLinkableCategories.map((cat) => {
-                              const allLinked = cat.linkedCodes.every((c) => (t.linkedCodes || []).includes(c));
-                              return (
-                                <button
-                                  key={cat.name}
-                                  onClick={() => toggleCronoTaskCategoria(t.id, cat)}
-                                  style={{
-                                    fontSize: 11, padding: '5px 10px', borderRadius: 999, cursor: 'pointer',
-                                    border: `1px solid ${allLinked ? cat.color : C.paleGray}`,
-                                    background: allLinked ? cat.color : C.white,
-                                    color: allLinked ? C.white : C.black, fontWeight: 600,
-                                  }}
-                                >
-                                  {allLinked ? '✓ ' : ''}{cat.name}
-                                </button>
-                              );
-                            })}
-                          </div>
-                        )}
-                      </div>
-                    )}
-                  </div>
-                );
-              })}
-            </div>
-          );
-        })()}
+        <CronoCantiere project={project} revisions={revisions} refRevision={cronoRef} listini={listini} defBuf={cronoDefBuf} onChange={updateCrono} />
       </div>
 
       <div style={{ ...card, marginBottom: 18 }}>
@@ -9862,6 +10477,15 @@ function ImpostazioniPage({ settings, onUpdate }) {
       <AccentColorCard settings={settings} onUpdate={onUpdate} sCard={sCard} sH3={sH3} sTag={sTag} sFlabel={sFlabel} sInput={sInput} sBtn={sBtn} />
 
       <div style={sCard}>
+        <h3 style={sH3}>Avvisi d'ordine del cronoprogramma</h3>
+        <p style={sTag}>Giorni di margine aggiunti al tempo di fornitura delle voci: l'avviso arriva fornitura + margine giorni prima dell'inizio della lavorazione. Ogni voce di listino può avere un margine suo.</p>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginTop: 12 }}>
+          <input type="number" min={0} value={settings.margineOrdini ?? CRONO_DEFAULT_MARGIN} onChange={(e) => onUpdate({ margineOrdini: e.target.value === '' ? '' : Math.max(0, Math.round(Number(e.target.value) || 0)) })} style={{ ...sInput, width: 100 }} />
+          <span style={{ fontSize: 14, color: C.midGray }}>giorni di margine</span>
+        </div>
+      </div>
+
+      <div style={sCard}>
         <h3 style={sH3}>Intestazione personalizzata</h3>
         <p style={sTag}>Carica un'immagine (es. la tua carta intestata già impaginata) da usare al posto dei dati anagrafici in cima a ogni pagina del PDF, dentro il margine della pagina.</p>
         <label style={sChk}>
@@ -11724,6 +12348,9 @@ export default function GestionaleEdilePreview() {
       <style>{`
         @import url('https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&display=swap');
         * { box-sizing: border-box; }
+        /* Font di base anche per le finestre aperte sopra la pagina (portali nel body): prima ereditavano il
+           serif di sistema del browser. */
+        body { font-family: ${FONT}; }
         html, body, #root { max-width: 100%; overflow-x: clip; }
         body { -webkit-font-smoothing: antialiased; -moz-osx-font-smoothing: grayscale; }
         .team-card:hover { border-color: #CFC4B6 !important; }
@@ -11780,6 +12407,19 @@ export default function GestionaleEdilePreview() {
             min-height: 0 !important;
             max-height: 420px;
           }
+        }
+
+        /* Listino sopra il computo quando non c'è spazio per affiancarli (classe messa dal componente in base
+           alla larghezza reale disponibile): niente "sticky", così non copre più le voci del computo. */
+        .catalog-split.stacked .listino-catalog-card {
+          position: static !important;
+          width: 100% !important;
+          max-height: none !important;
+        }
+        .catalog-split.stacked .listino-catalog-scroll {
+          flex: none !important;
+          min-height: 0 !important;
+          max-height: 420px;
         }
 
         @media (max-width: 880px) {
@@ -11852,6 +12492,7 @@ export default function GestionaleEdilePreview() {
             )}
             {group.items.map((item) => {
               const active = page === item.key;
+              const ordersDue = item.key === 'progetti' ? projects.reduce((n, p) => n + cronoDueOrders(p, cronoMargin(studioSettings)).length, 0) : 0;
               const count = item.key === 'progetti'
                 ? projects.length
                 : item.key === 'computi'
@@ -11871,8 +12512,11 @@ export default function GestionaleEdilePreview() {
                 >
                   {item.icon}
                   <span style={{ flex: count ? '0 1 auto' : 1 }}>{item.label}</span>
+                  {ordersDue > 0 && (
+                    <span title={`${ordersDue} ${ordersDue === 1 ? 'ordine da fare' : 'ordini da fare'} (in ritardo o entro 7 giorni)`} style={{ marginLeft: 'auto', fontSize: 11, fontWeight: 700, height: 20, borderRadius: 10, background: '#B42318', color: '#fff', display: 'flex', alignItems: 'center', padding: '0 6px', whiteSpace: 'nowrap' }}>🔔 {ordersDue}</span>
+                  )}
                   {!!count && (
-                    <span style={{ marginLeft: 'auto', fontSize: 11, fontWeight: 600, minWidth: 20, height: 20, borderRadius: 10, background: active ? '#fff' : C.maroon, color: active ? '#2B2321' : '#fff', display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '0 5px' }}>{count}</span>
+                    <span style={{ marginLeft: ordersDue > 0 ? 4 : 'auto', fontSize: 11, fontWeight: 600, minWidth: 20, height: 20, borderRadius: 10, background: active ? '#fff' : C.maroon, color: active ? '#2B2321' : '#fff', display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '0 5px' }}>{count}</span>
                   )}
                 </a>
               );
@@ -11962,7 +12606,7 @@ export default function GestionaleEdilePreview() {
             invece che alla pagina). 'clip' taglia comunque l'overflow orizzontale ma senza creare quel contenitore,
             quindi lo sticky funziona di nuovo; le singole tabelle larghe restano scorrevili con la classe .table-scroll. */}
         <main className="app-main" style={{ padding: '22px 32px 48px', flex: 1, overflowX: 'clip', minWidth: 0, width: '100%', background: '#FAF9F6' }}>
-          {page === 'dashboard' && <Dashboard onNavigate={setPage} onOpenProject={openProject} projects={projects} listini={listini} activeListinoId={activeListinoId} fornitoriCatalog={fornitoriCatalog} profile={profile} />}
+          {page === 'dashboard' && <Dashboard onNavigate={setPage} onOpenProject={openProject} projects={projects} listini={listini} activeListinoId={activeListinoId} fornitoriCatalog={fornitoriCatalog} profile={profile} studioSettings={studioSettings} />}
           {page === 'listino' && <ListinoPage listini={listini} setListini={updateListini} activeId={activeListinoId} setActiveId={setActiveListinoId} projects={projects} setProjects={setProjects} />}
           {page === 'progetti' && <ProgettiPage projects={projects} setProjects={setProjects} onOpenProject={openProject} />}
           {page === 'progetto-dettaglio' && selectedProject && (
@@ -11977,6 +12621,7 @@ export default function GestionaleEdilePreview() {
               requestPdf={requestPdf}
               onOpenRilievo={() => { setRilievoProjectId(selectedProject.id); setPage('rilievo'); }}
               profile={profile}
+              studioSettings={studioSettings}
             />
           )}
           {page === 'computi' && <ComputiPage projects={projects} setProjects={setProjects} onOpenProject={openProject} onOpenRevision={openRevisionInProject} requestPdf={requestPdf} />}
