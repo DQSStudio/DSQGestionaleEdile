@@ -4138,7 +4138,7 @@ function CronoCantiere({ project, revisions, refRevision, listini, defBuf, onCha
   const crono = normalizeCrono(project);
   const today = cdToday();
   const [view, setView] = useState('gantt');
-  const [zoom, setZoom] = useState(26);
+  const [zoom, setZoom] = useState(() => (typeof window !== 'undefined' && window.innerWidth < 760 ? 12 : 26));
   const [collapsed, setCollapsed] = useState({});
   const [drag, setDrag] = useState(null); // { id, start, dur } anteprima durante il trascinamento
   const dragRef = useRef(null);
@@ -4148,6 +4148,13 @@ function CronoCantiere({ project, revisions, refRevision, listini, defBuf, onCha
   const [showNoTiming, setShowNoTiming] = useState(false);
   const ganttRef = useRef(null);
   const scrolledRef = useRef(false);
+  // Su smartphone la colonna dei nomi si stringe (solo codice e nome), così resta spazio per le barre del Gantt.
+  const [narrow, setNarrow] = useState(() => typeof window !== 'undefined' && window.innerWidth < 760);
+  React.useEffect(() => {
+    const onResize = () => setNarrow(window.innerWidth < 760);
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, []);
 
   const groups = refRevision ? buildComputoGroups(refRevision) : [];
   const macroOrder = groups.map((g) => g.name);
@@ -4259,7 +4266,7 @@ function CronoCantiere({ project, revisions, refRevision, listini, defBuf, onCha
   // ---------- Gantt ----------
   const renderGantt = () => {
     if (!shown.length) return null;
-    const W = zoom; const LW = 300;
+    const W = zoom; const LW = narrow ? 128 : 300;
     const min = ganttMin();
     const max = cdAdd(span.end, 21 - cdDow(span.end));
     const days = cdDiff(min, max) + 1;
@@ -4268,7 +4275,7 @@ function CronoCantiere({ project, revisions, refRevision, listini, defBuf, onCha
     dates.forEach((s) => { const k = s.slice(0, 7); const last = months[months.length - 1]; if (!last || last.k !== k) months.push({ k, n: 1, s }); else last.n++; });
     const todayX = cdDiff(min, today) * W + W / 2;
     const bg = (
-      <div style={{ position: 'absolute', inset: 0, display: 'flex', pointerEvents: 'none' }}>
+      <div style={{ position: 'absolute', inset: 0, display: 'flex', flexWrap: 'nowrap', pointerEvents: 'none' }}>
         {dates.map((s) => <div key={s} style={{ width: W, flex: 'none', borderLeft: '1px solid #F5F1EB', background: cdIsWork(s) ? undefined : '#FAF6F1' }} />)}
       </div>
     );
@@ -4277,13 +4284,13 @@ function CronoCantiere({ project, revisions, refRevision, listini, defBuf, onCha
     return (
       <div ref={ganttRef} style={{ border: `1px solid ${C.paleGray}`, borderRadius: 12, overflow: 'auto', background: '#fff', maxHeight: 640 }}>
         <div style={{ width: LW + days * W, position: 'relative' }}>
-          <div style={{ display: 'flex', position: 'sticky', top: 0, zIndex: 7, background: '#fff' }}>
-            <div style={{ ...leftCell, zIndex: 8, height: 52, display: 'flex', alignItems: 'flex-end', padding: '0 12px 6px', fontSize: 10.5, letterSpacing: '.08em', textTransform: 'uppercase', color: C.gray, fontWeight: 600, borderBottom: `1px solid ${C.paleGray}` }}>Lavorazione</div>
+          <div style={{ display: 'flex', flexWrap: 'nowrap', position: 'sticky', top: 0, zIndex: 7, background: '#fff' }}>
+            <div style={{ ...leftCell, zIndex: 8, height: 52, display: 'flex', flexWrap: 'nowrap', alignItems: 'flex-end', padding: narrow ? '0 8px 6px' : '0 12px 6px', fontSize: 10.5, letterSpacing: '.08em', textTransform: 'uppercase', color: C.gray, fontWeight: 600, borderBottom: `1px solid ${C.paleGray}` }}>Lavorazione</div>
             <div style={{ width: days * W, flex: 'none' }}>
-              <div style={{ display: 'flex', borderBottom: `1px solid ${C.paleGray}` }}>
+              <div style={{ display: 'flex', flexWrap: 'nowrap', borderBottom: `1px solid ${C.paleGray}` }}>
                 {months.map((m) => <div key={m.k} style={{ width: m.n * W, flex: 'none', fontSize: 11.5, fontWeight: 600, padding: '5px 6px', borderLeft: `1px solid ${C.paleGray}`, whiteSpace: 'nowrap', overflow: 'hidden', color: C.midGray, textTransform: 'capitalize' }}>{cdMonthLabel(m.s)}</div>)}
               </div>
-              <div style={{ display: 'flex', borderBottom: `1px solid ${C.paleGray}` }}>
+              <div style={{ display: 'flex', flexWrap: 'nowrap', borderBottom: `1px solid ${C.paleGray}` }}>
                 {dates.map((s) => <div key={s} title={cdIsHoliday(s) ? 'Festivo' : undefined} style={{ width: W, flex: 'none', fontSize: 10, textAlign: 'center', padding: '4px 0', color: s === today ? '#fff' : C.gray, background: s === today ? C.maroon : (cdIsWork(s) ? undefined : '#F7F2EC'), fontWeight: s === today ? 700 : 400, borderLeft: '1px solid #F1ECE5' }}>{W >= 20 || cdDow(s) === 0 ? cdD(s).getUTCDate() : ''}</div>)}
               </div>
             </div>
@@ -4296,12 +4303,12 @@ function CronoCantiere({ project, revisions, refRevision, listini, defBuf, onCha
             const isCol = !!collapsed[macro];
             return (
               <React.Fragment key={macro}>
-                <div style={{ display: 'flex' }}>
-                  <div onClick={() => setCollapsed((c) => ({ ...c, [macro]: !c[macro] }))} style={{ ...leftCell, background: '#FAF7F2', height: 32, display: 'flex', alignItems: 'center', gap: 8, padding: '0 12px', fontSize: 11.5, fontWeight: 700, letterSpacing: '.05em', textTransform: 'uppercase', borderBottom: `1px solid ${C.paleGray}`, cursor: 'pointer', overflow: 'hidden', whiteSpace: 'nowrap' }}>
+                <div style={{ display: 'flex', flexWrap: 'nowrap' }}>
+                  <div onClick={() => setCollapsed((c) => ({ ...c, [macro]: !c[macro] }))} title={macro} style={{ ...leftCell, background: '#FAF7F2', height: 32, display: 'flex', flexWrap: 'nowrap', alignItems: 'center', gap: narrow ? 5 : 8, padding: narrow ? '0 8px' : '0 12px', fontSize: 11.5, fontWeight: 700, letterSpacing: '.05em', textTransform: 'uppercase', borderBottom: `1px solid ${C.paleGray}`, cursor: 'pointer', overflow: 'hidden', whiteSpace: 'nowrap' }}>
                     <span style={{ width: 9, height: 9, borderRadius: '50%', background: col, flex: 'none' }} />
                     <span>{isCol ? '▸' : '▾'}</span>
                     <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>{macro}</span>
-                    <span style={{ fontWeight: 500, letterSpacing: 0, textTransform: 'none', color: C.gray }}>· {list.length}</span>
+                    {!narrow && <span style={{ fontWeight: 500, letterSpacing: 0, textTransform: 'none', color: C.gray }}>· {list.length}</span>}
                   </div>
                   <div style={{ width: days * W, flex: 'none', position: 'relative', height: 32, background: '#FAF7F2', borderBottom: `1px solid ${C.paleGray}` }}>
                     <div style={{ position: 'absolute', top: 10, height: 12, borderRadius: 4, opacity: 0.3, background: col, left: cdDiff(min, cs) * W, width: (cdDiff(cs, ce) + 1) * W }} />
@@ -4315,17 +4322,17 @@ function CronoCantiere({ project, revisions, refRevision, listini, defBuf, onCha
                   const inside = bw >= t.name.length * 6.4 + 24;
                   const canAl = Number(t.sup) > 0;
                   return (
-                    <div key={t.id} style={{ display: 'flex' }}>
-                      <div style={{ ...leftCell, height: 40, display: 'flex', alignItems: 'center', gap: 7, padding: '0 8px 0 12px', borderBottom: '1px solid #F1ECE5', fontSize: 12.5, whiteSpace: 'nowrap', overflow: 'hidden' }}>
-                        <span style={{ fontSize: 11, fontWeight: 700, color: C.maroon, width: 54, flex: 'none', overflow: 'hidden', textOverflow: 'ellipsis' }}>{t.code || (t.manual ? '—' : '')}</span>
+                    <div key={t.id} style={{ display: 'flex', flexWrap: 'nowrap' }}>
+                      <div style={{ ...leftCell, height: 40, display: 'flex', flexWrap: 'nowrap', alignItems: 'center', gap: narrow ? 4 : 7, padding: narrow ? '0 6px 0 8px' : '0 8px 0 12px', borderBottom: '1px solid #F1ECE5', fontSize: 12.5, whiteSpace: 'nowrap', overflow: 'hidden' }}>
+                        {(!narrow || t.code) && <span style={{ fontSize: 11, fontWeight: 700, color: C.maroon, width: narrow ? 'auto' : 54, flex: 'none', overflow: 'hidden', textOverflow: 'ellipsis' }}>{t.code || (t.manual ? '—' : '')}</span>}
                         <button onClick={() => setModalTask(t)} title={t.name} style={{ flex: 1, minWidth: 0, background: 'none', border: 'none', padding: 0, textAlign: 'left', fontSize: 12.5, color: C.black, cursor: 'pointer', overflow: 'hidden', textOverflow: 'ellipsis', fontFamily: FONT }}>{t.name}</button>
-                        <span style={{ fontSize: 11, color: C.gray, flex: 'none' }}>{t.dur} gg</span>
-                        <button
+                        {!narrow && <span style={{ fontSize: 11, color: C.gray, flex: 'none' }}>{t.dur} gg</span>}
+                        {!narrow && <button
                           onClick={() => canAl && patchTask(t.id, { al: !t.al })}
                           disabled={!canAl}
                           title={canAl ? `Avviso d'ordine ${t.al ? 'acceso' : 'spento'} (fornitura ${t.sup} gg)` : 'Nessun tempo di fornitura: aprite la lavorazione per inserirlo'}
                           style={{ border: 'none', background: 'none', cursor: canAl ? 'pointer' : 'default', fontSize: 15, padding: '2px 3px', opacity: canAl ? (t.al ? 1 : 0.3) : 0.12, filter: t.al && canAl ? 'none' : 'grayscale(1)', flex: 'none' }}
-                        >🔔</button>
+                        >🔔</button>}
                       </div>
                       <div style={{ width: days * W, flex: 'none', position: 'relative', height: 40, borderBottom: '1px solid #F1ECE5' }}>
                         {bg}
@@ -4341,7 +4348,7 @@ function CronoCantiere({ project, revisions, refRevision, listini, defBuf, onCha
                         <div
                           onPointerDown={(e) => startDrag(e, t, 'gantt')}
                           title={`${t.name}\n${cdFmt(t.start)} → ${cdFmt(end)} · ${t.dur} giorni lavorativi\nTrascinate per spostare, tirate i bordi per cambiare la durata, cliccate per i dettagli`}
-                          style={{ position: 'absolute', top: 8, height: 24, left: bl, width: bw, borderRadius: 7, background: col, color: '#fff', fontSize: 11.5, fontWeight: 600, display: 'flex', alignItems: 'center', padding: '0 11px', whiteSpace: 'nowrap', overflow: 'hidden', cursor: 'grab', userSelect: 'none', touchAction: 'none', zIndex: 2, boxShadow: drag && drag.id === t.id ? '0 0 0 3px rgba(0,0,0,.15)' : 'none' }}
+                          style={{ position: 'absolute', top: 8, height: 24, left: bl, width: bw, borderRadius: 7, background: col, color: '#fff', fontSize: 11.5, fontWeight: 600, display: 'flex', flexWrap: 'nowrap', alignItems: 'center', padding: '0 11px', whiteSpace: 'nowrap', overflow: 'hidden', cursor: 'grab', userSelect: 'none', touchAction: 'none', zIndex: 2, boxShadow: drag && drag.id === t.id ? '0 0 0 3px rgba(0,0,0,.15)' : 'none' }}
                         >
                           <span data-h="l" style={{ position: 'absolute', left: 0, top: 0, bottom: 0, width: 9, cursor: 'ew-resize' }} />
                           {inside ? t.name : ''}
@@ -4480,7 +4487,7 @@ function CronoCantiere({ project, revisions, refRevision, listini, defBuf, onCha
         </div>
       )}
 
-      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(320px, 1fr))', gap: 14, marginTop: 16 }}>
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(320px, 100%), 1fr))', gap: 14, marginTop: 16 }}>
         <div style={{ border: `1px solid ${C.paleGray}`, borderRadius: 12, padding: 14, background: '#fff' }}>
           <p style={{ fontWeight: 700, fontSize: 15, margin: '0 0 2px' }}>Ordini da fare</p>
           <p style={{ fontSize: 12, color: C.gray, margin: '0 0 8px' }}>Lavorazioni con tempo di fornitura. Margine predefinito dello studio: {defBuf} giorni.</p>
