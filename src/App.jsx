@@ -5218,7 +5218,7 @@ function ProjectDetailPage({ project, onBack, onUpdateProject, listini, onUpdate
     const baseRevisions = replaced ? revisions.filter((r) => r !== replaced) : revisions;
     const source = baseRevisions.find((r) => String(r.id) === String(link?.revision_id)) || baseRevisions[baseRevisions.length - 1];
     if (!source) { alert('Questo progetto non ha più revisioni a cui applicare l\'offerta.'); return null; }
-    const prezzi = new Map((offerta.prezzi || []).map((p) => [String(p.id), p]));
+    const prezzi = offertaPrezziMap(offerta, link);
     const newItems = structuredClone(source.items || []).map((it) => {
       if (it.type === 'subtotal') return it;
       const p = prezzi.get(String(it.id));
@@ -10774,15 +10774,48 @@ function offertaFilterItems(revision, selezione) {
     return true;
   });
 }
-function buildOffertaSnapshot(project, revision, selezione = null) {
+// Revisione approvata da cui deriva quella da inviare (risalendo le copie "forkedFrom"; se la catena non porta a
+// una revisione approvata, l'ultima approvata precedente con voci in comune). null se non ce n'è.
+function offertaBaseApprovata(project, revision) {
+  if (!revision) return null;
+  const revs = project?.revisions || [];
+  const isAppr = (r) => r && r.status && r.status !== STATUS_OPTIONS[0];
+  if (isAppr(revision)) return null; // si sta inviando proprio la revisione approvata: niente da bloccare
+  const ids = new Set((revision.items || []).filter((it) => it.type !== 'subtotal').map((it) => String(it.id)));
+  const shares = (r) => (r.items || []).some((it) => it.type !== 'subtotal' && ids.has(String(it.id)));
+  const seen = new Set();
+  let cur = revision;
+  while (cur && cur.forkedFrom != null && !seen.has(String(cur.forkedFrom))) {
+    seen.add(String(cur.forkedFrom));
+    const parent = revs.find((r) => String(r.id) === String(cur.forkedFrom));
+    if (!parent) break;
+    if (isAppr(parent)) return shares(parent) ? parent : null;
+    cur = parent;
+  }
+  const idx = revs.findIndex((r) => String(r.id) === String(revision.id));
+  for (let i = (idx >= 0 ? idx : revs.length) - 1; i >= 0; i--) if (isAppr(revs[i]) && shares(revs[i])) return revs[i];
+  return null;
+}
+// Voci della revisione già presenti (stesso id) nella revisione approvata, con il prezzo impresa approvato.
+function offertaPrezziApprovati(base) {
+  const m = new Map();
+  (base?.items || []).forEach((it) => { if (it.type !== 'subtotal') m.set(String(it.id), parseEuro(it.unitPriceImpresa)); });
+  return m;
+}
+
+// opzioni.prezzate = revisione approvata: le voci che vengono da lì arrivano all'impresa già prezzate e bloccate
+// (locked + lockedPrice = prezzo impresa approvato); l'impresa prezza solo le voci nuove.
+function buildOffertaSnapshot(project, revision, selezione = null, opzioni = {}) {
   const parti = getParti(revision);
   const chosen = offertaFilterItems(revision, selezione);
+  const approvati = opzioni.prezzate ? offertaPrezziApprovati(opzioni.prezzate) : null;
+  const lockOf = (it) => (approvati && approvati.has(String(it.id)) ? { locked: true, lockedPrice: Math.round(approvati.get(String(it.id)) * 100) / 100 } : {});
   const toSections = (items, prefix) => buildComputoGroups({ ...revision, items, extraSections: [], categorieDefinite: {} }).map((g) => ({
     name: prefix ? `${prefix} — ${g.name}` : g.name,
     ...(prefix ? { parte: prefix } : {}),
     categorie: g.categorie.filter((c) => c.items.length).map((c) => ({
       name: c.name,
-      items: c.items.map((it) => ({ id: String(it.id), code: it.code || '', desc: it.desc || '', qty: it.qty || '0', unit: it.unit || '', note: it.noteCliente || '' })),
+      items: c.items.map((it) => ({ id: String(it.id), code: it.code || '', desc: it.desc || '', qty: it.qty || '0', unit: it.unit || '', note: it.noteCliente || '', ...lockOf(it) })),
     })),
   })).filter((sec) => sec.categorie.length);
   // Computo diviso in piani/parti: ogni macrosezione viene ripetuta per parte ("Piano terra — Demolizioni"),
@@ -10802,13 +10835,27 @@ function buildOffertaSnapshot(project, revision, selezione = null) {
     macrosezioni: [...new Set(chosen.map(offertaItemMacro))],
     parti: parti.length ? [...new Set(chosen.map((it) => itemParte(it, parti)))].map((n) => (n === NO_PARTE ? 'Senza parte' : n)) : [],
   } : null;
+  const nLocked = approvati ? chosen.filter((it) => approvati.has(String(it.id))).length : 0;
   return {
     noteInizio: revision.noteInizio || '',
     noteFine: revision.noteFine || '',
     ubicazione: project.header?.ubicazione || '',
     sections,
     ...(filtro ? { filtro } : {}),
+    ...(nLocked ? { prezzate: { revisione: opzioni.prezzate.customName || opzioni.prezzate.label, voci: nLocked, nuove: chosen.length - nLocked } } : {}),
   };
+}
+
+// Prezzi di un'offerta per voce: quelli inviati dall'impresa, con i prezzi già concordati (voci bloccate del link)
+// che valgono sempre, anche se dall'impresa arrivasse un valore diverso.
+function offertaPrezziMap(offerta, link) {
+  const m = new Map((offerta?.prezzi || []).map((p) => [String(p.id), p]));
+  (link?.snapshot?.sections || []).forEach((sec) => sec.categorie.forEach((c) => c.items.forEach((it) => {
+    if (it.locked && it.lockedPrice !== undefined && it.lockedPrice !== null) {
+      m.set(String(it.id), { id: it.id, price: Number(it.lockedPrice) || 0, note: m.get(String(it.id))?.note || '', locked: true });
+    }
+  })));
+  return m;
 }
 
 // Scelta di cosa mandare all'impresa: piani/parti (se il computo è diviso) e macrosezioni, con la possibilità
@@ -10914,6 +10961,7 @@ const offertaSelezioneIniziale = (revision) => {
 };
 
 const nVoci = (n) => `${n} ${n === 1 ? 'voce' : 'voci'}`;
+const offertaPrezzateLabel = (p) => `${nVoci(p.voci)} già prezzat${p.voci === 1 ? 'a' : 'e'} da «${p.revisione}», ${nVoci(p.nuove)} da prezzare`;
 const offertaFiltroLabel = (f) => `Inviate ${f.voci} voci su ${f.totaleVoci}${f.parti?.length ? ` · ${f.parti.join(', ')}` : ''} · ${f.macrosezioni.join(', ')}`;
 
 function OfferteImpreseModal({ project, revision, onClose, onAcceptOffer }) {
@@ -10923,6 +10971,10 @@ function OfferteImpreseModal({ project, revision, onClose, onAcceptOffer }) {
   const [userId, setUserId] = useState(null);
   const [newImpresa, setNewImpresa] = useState('');
   const [selezione, setSelezione] = useState(() => offertaSelezioneIniziale(revision));
+  // Revisione con modifiche a un computo già approvato: si sceglie se mandarla vuota o con le voci già approvate
+  // prezzate e bloccate (l'impresa prezza solo le voci aggiunte).
+  const baseApprovata = React.useMemo(() => offertaBaseApprovata(project, revision), [project, revision]);
+  const [modoPrezzi, setModoPrezzi] = useState('prezzato'); // 'vuoto' | 'prezzato'
   const [justCreated, setJustCreated] = useState(null); // { url, pin, impresa, filtro }
   const [opened, setOpened] = useState(null); // offerta aperta nel dettaglio
   const [busy, setBusy] = useState(false);
@@ -10949,8 +11001,9 @@ function OfferteImpreseModal({ project, revision, onClose, onAcceptOffer }) {
     const impresa = newImpresa.trim();
     if (!impresa) { alert("Scrivi il nome dell'impresa."); return; }
     if (!revision) { alert('Apri prima una revisione del computo.'); return; }
-    const snapshot = buildOffertaSnapshot(project, revision, selezione);
+    const snapshot = buildOffertaSnapshot(project, revision, selezione, { prezzate: baseApprovata && modoPrezzi === 'prezzato' ? baseApprovata : null });
     if (!snapshot.sections.length) { alert("Scegli almeno una sezione da inviare all'impresa."); return; }
+    if (snapshot.prezzate && !snapshot.prezzate.nuove && !confirm('Tutte le voci scelte hanno già un prezzo approvato: l\'impresa non avrà nulla da prezzare. Creare comunque il link?')) return;
     setBusy(true);
     const token = crypto.randomUUID ? crypto.randomUUID().replace(/-/g, '') : `${Date.now().toString(36)}${Math.random().toString(36).slice(2)}`;
     const pin = String(Math.floor(100000 + Math.random() * 900000));
@@ -10960,7 +11013,7 @@ function OfferteImpreseModal({ project, revision, onClose, onAcceptOffer }) {
     });
     setBusy(false);
     if (error) { alert('Creazione del link non riuscita: ' + error.message); return; }
-    setJustCreated({ url: offertaUrl(token), pin, impresa, filtro: snapshot.filtro });
+    setJustCreated({ url: offertaUrl(token), pin, impresa, filtro: snapshot.filtro, prezzate: snapshot.prezzate });
     setNewImpresa('');
     reload();
   };
@@ -11070,13 +11123,36 @@ function OfferteImpreseModal({ project, revision, onClose, onAcceptOffer }) {
                 L'impresa vedrà la revisione aperta ora (<b>{revision?.customName || revision?.label}</b>) con le voci scelte qui sotto, quantità e note, ma nessun prezzo dello studio e nessun dato del cliente.
               </p>
               {revision && <OffertaSelezione revision={revision} selezione={selezione} onChange={setSelezione} />}
+              {revision && baseApprovata && (() => {
+                const approvati = offertaPrezziApprovati(baseApprovata);
+                const chosenItems = offertaFilterItems(revision, selezione);
+                const nOld = chosenItems.filter((it) => approvati.has(String(it.id))).length;
+                const nNew = chosenItems.length - nOld;
+                const opt = (val, title, text) => (
+                  <label style={{ display: 'flex', gap: 10, alignItems: 'flex-start', padding: '10px 12px', borderRadius: 10, border: `1px solid ${modoPrezzi === val ? C.maroon : C.paleGray}`, background: modoPrezzi === val ? '#FCF6F4' : C.white, cursor: 'pointer' }}>
+                    <input type="radio" name="modoPrezzi" checked={modoPrezzi === val} onChange={() => setModoPrezzi(val)} style={{ width: 17, height: 17, accentColor: C.maroon, marginTop: 1, flexShrink: 0 }} />
+                    <span><span style={{ display: 'block', fontSize: 13, fontWeight: 600, color: C.black }}>{title}</span><span style={{ display: 'block', fontSize: 12, color: C.darkGray, marginTop: 2, lineHeight: 1.45 }}>{text}</span></span>
+                  </label>
+                );
+                return (
+                  <div style={{ marginTop: 14 }}>
+                    <div style={{ fontSize: 12, fontWeight: 600, color: C.black, marginBottom: 4 }}>Prezzi delle voci già approvate</div>
+                    <p style={{ fontSize: 11.5, color: C.gray, margin: '0 0 8px' }}>Questa revisione modifica il computo approvato <b style={{ color: C.black }}>{baseApprovata.customName || baseApprovata.label}</b>: tra le voci scelte, {nVoci(nOld)} {nOld === 1 ? 'viene' : 'vengono'} da lì e {nVoci(nNew)} {nNew === 1 ? 'è nuova' : 'sono nuove'}.</p>
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                      {opt('prezzato', 'Già prezzato: l\'impresa prezza solo le voci nuove', `Le ${nVoci(nOld)} del computo approvato arrivano con il prezzo impresa approvato e non si possono modificare.`)}
+                      {opt('vuoto', 'Vuoto: l\'impresa prezza tutte le voci', 'Nessun prezzo inviato, come per un computo nuovo.')}
+                    </div>
+                  </div>
+                );
+              })()}
             </div>
             {justCreated && (
               <div style={{ border: `1px solid ${C.maroon}`, borderRadius: 12, padding: 14, marginBottom: 16 }}>
                 <div style={{ fontSize: 13, fontWeight: 600, color: C.black, marginBottom: 6 }}>Link per {justCreated.impresa} pronto</div>
                 <div style={{ fontSize: 12, color: C.darkGray, wordBreak: 'break-all', marginBottom: 4 }}>{justCreated.url}</div>
                 <div style={{ fontSize: 13, color: C.black, marginBottom: justCreated.filtro?.parziale ? 4 : 10 }}>PIN: <b style={{ letterSpacing: '0.15em' }}>{justCreated.pin}</b></div>
-                {justCreated.filtro?.parziale && <div style={{ fontSize: 12, color: C.darkGray, marginBottom: 10 }}>{offertaFiltroLabel(justCreated.filtro)}</div>}
+                {justCreated.filtro?.parziale && <div style={{ fontSize: 12, color: C.darkGray, marginBottom: justCreated.prezzate ? 2 : 10 }}>{offertaFiltroLabel(justCreated.filtro)}</div>}
+                {justCreated.prezzate && <div style={{ fontSize: 12, color: C.darkGray, marginBottom: 10 }}>🔒 {offertaPrezzateLabel(justCreated.prezzate)}</div>}
                 <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
                   <button onClick={() => copy(shareText(justCreated.impresa, justCreated.url, justCreated.pin))} style={{ border: 'none', background: C.black, color: C.white, borderRadius: 999, padding: '7px 14px', fontSize: 12, fontWeight: 600, cursor: 'pointer' }}>Copia messaggio con link e PIN</button>
                   <button onClick={() => copy(justCreated.url)} style={{ border: `1px solid ${C.paleGray}`, background: C.white, borderRadius: 999, padding: '7px 14px', fontSize: 12, cursor: 'pointer' }}>Copia solo link</button>
@@ -11092,6 +11168,7 @@ function OfferteImpreseModal({ project, revision, onClose, onAcceptOffer }) {
                       <div style={{ fontSize: 13, fontWeight: 600, color: C.black }}>{l.impresa_nome}</div>
                       <div style={{ fontSize: 11.5, color: C.gray }}>{l.revision_label} · PIN {l.pin} · {l.active ? 'attivo' : 'disattivato'}</div>
                       <div style={{ fontSize: 11.5, color: C.darkGray }}>{l.snapshot?.filtro?.parziale ? offertaFiltroLabel(l.snapshot.filtro) : 'Computo completo'}</div>
+                      {l.snapshot?.prezzate && <div style={{ fontSize: 11.5, color: C.darkGray }}>🔒 {offertaPrezzateLabel(l.snapshot.prezzate)}</div>}
                     </div>
                     <button onClick={() => copy(shareText(l.impresa_nome, offertaUrl(l.token), l.pin))} style={{ border: `1px solid ${C.paleGray}`, background: C.white, borderRadius: 999, padding: '5px 11px', fontSize: 11.5, cursor: 'pointer' }}>Copia link e PIN</button>
                     <button onClick={() => toggleLink(l)} style={{ border: `1px solid ${C.paleGray}`, background: C.white, borderRadius: 999, padding: '5px 11px', fontSize: 11.5, cursor: 'pointer', color: l.active ? C.maroon : C.black }}>{l.active ? 'Disattiva' : 'Riattiva'}</button>
@@ -11151,7 +11228,7 @@ function OfferteConfronto({ offerte, linkOf, project, onOpen }) {
   sel.forEach((o) => {
     const link = linkOf(o.link_id);
     const src = (project.revisions || []).find((r) => String(r.id) === String(link?.revision_id));
-    const prezzi = new Map((o.prezzi || []).map((pz) => [String(pz.id), pz]));
+    const prezzi = offertaPrezziMap(o, link);
     link.snapshot.sections.forEach((sec) => {
       if (!secIdx.has(sec.name)) { secIdx.set(sec.name, sections.length); sections.push({ name: sec.name, cats: [], catIdx: new Map() }); }
       const S = sections[secIdx.get(sec.name)];
@@ -11426,7 +11503,7 @@ function OffertaDettaglioModal({ offerta, link, project, busy, onBack, onAccept,
   const [replacePrev, setReplacePrev] = useState(true);
   const [reaccept, setReaccept] = useState(false);
   const snapshot = link?.snapshot || { sections: [] };
-  const prezzi = new Map((offerta.prezzi || []).map((p) => [String(p.id), p]));
+  const prezzi = offertaPrezziMap(offerta, link);
   const sourceRev = (project.revisions || []).find((r) => String(r.id) === String(link?.revision_id));
   const sourceItems = new Map((sourceRev?.items || []).map((it) => [String(it.id), it]));
   const missing = snapshot.sections.reduce((n, s) => n + s.categorie.reduce((m, c) => m + c.items.filter((it) => !prezzi.has(it.id)).length, 0), 0);
@@ -11484,7 +11561,7 @@ function OffertaDettaglioModal({ offerta, link, project, busy, onBack, onAccept,
                               {p?.note && <div style={{ fontSize: 11, color: C.maroon, fontStyle: 'italic', marginTop: 3 }}>Nota impresa: {p.note}</div>}
                             </td>
                             <td style={num}>{it.qty} {it.unit}</td>
-                            <td style={{ ...num, fontWeight: 600 }}>{offered !== null ? formatEuro(offered) : '—'}</td>
+                            <td style={{ ...num, fontWeight: 600 }} title={p?.locked ? 'Prezzo già concordato nel computo approvato: l\'impresa non poteva cambiarlo' : undefined}>{p?.locked ? '🔒 ' : ''}{offered !== null ? formatEuro(offered) : '—'}</td>
                             <td style={{ ...num, fontWeight: 600, color: C.maroon }}>{offImp !== null ? formatEuro(offImp) : '—'}</td>
                             <td style={{ ...num, color: C.gray }}>{studioImp !== null ? formatEuro(studioImp) : '—'}</td>
                             <td style={{ ...num, color: diff === null ? C.gray : diff > 0 ? C.maroon : '#2F5D45' }}>{diff === null ? '—' : `${diff > 0 ? '+' : ''}${itNum(diff, 1)}%`}</td>
@@ -11614,6 +11691,7 @@ async function downloadOffertaPdf({ data, priceOf, notes, referente, email, tele
         const pz = priceOf(it.id);
         const a = amount(it);
         let desc = it.desc || '';
+        if (it.locked) desc += '\nPrezzo già concordato (computo approvato)';
         if (it.note) desc += `\nNota studio: ${it.note}`;
         if ((notes[it.id] || '').trim()) desc += `\nNota impresa: ${notes[it.id].trim()}`;
         body.push([it.code || '', desc, it.qty || '', it.unit || '', pz === null ? '-' : eur(pz), a === null ? 'non quotata' : eur(a)]);
@@ -11732,14 +11810,17 @@ function OffertaImpresaView({ token }) {
 
   const sections = data?.snapshot?.sections || [];
   const allItems = sections.flatMap((s) => s.categorie.flatMap((c) => c.items));
-  const priceOf = (id) => (String(prices[id] ?? '').trim() === '' ? null : parseEuro(prices[id]));
+  // Voci già prezzate dallo studio (computo approvato): prezzo fisso, non modificabile dall'impresa.
+  const lockedPrice = new Map(allItems.filter((it) => it.locked).map((it) => [String(it.id), Number(it.lockedPrice) || 0]));
+  const toPrice = allItems.filter((it) => !lockedPrice.has(String(it.id)));
+  const priceOf = (id) => (lockedPrice.has(String(id)) ? lockedPrice.get(String(id)) : (String(prices[id] ?? '').trim() === '' ? null : parseEuro(prices[id])));
   const sectionTotal = (s) => s.categorie.reduce((n, c) => n + c.items.reduce((m, it) => m + (priceOf(it.id) || 0) * parseEuro(it.qty), 0), 0);
   const total = sections.reduce((n, s) => n + sectionTotal(s), 0);
-  const filled = allItems.filter((it) => priceOf(it.id) !== null).length;
+  const filled = toPrice.filter((it) => priceOf(it.id) !== null).length;
 
   const submit = async () => {
-    if (!filled) { alert('Inserisci almeno un prezzo prima di inviare.'); return; }
-    if (filled < allItems.length && !confirm(`Hai compilato ${filled} voci su ${allItems.length}. Inviare comunque l'offerta?`)) return;
+    if (!filled && toPrice.length) { alert('Inserisci almeno un prezzo prima di inviare.'); return; }
+    if (filled < toPrice.length && !confirm(`Hai compilato ${filled} voci su ${toPrice.length}. Inviare comunque l'offerta?`)) return;
     if (!referente.trim() && !confirm('Non hai indicato un referente. Inviare comunque?')) return;
     const payload = allItems.filter((it) => priceOf(it.id) !== null).map((it) => ({ id: it.id, price: priceOf(it.id), note: (notes[it.id] || '').trim() }));
     setSending(true);
@@ -11810,6 +11891,7 @@ function OffertaImpresaView({ token }) {
           </div>
         )}
         <div style={{ background: '#fff', border: '1px solid #E3D9CC', borderRadius: 14, padding: '14px 16px', marginBottom: 16, fontSize: 13, color: '#4A403C', lineHeight: 1.55 }}>
+          {lockedPrice.size > 0 && <div style={{ background: '#FAF6EF', border: '1px solid #E8DCC8', borderRadius: 10, padding: '9px 12px', marginBottom: 10 }}>🔒 <b>{lockedPrice.size} {lockedPrice.size === 1 ? 'voce ha' : 'voci hanno'} già un prezzo concordato</b> con lo studio (computo già approvato): {lockedPrice.size === 1 ? 'è indicata' : 'sono indicate'} con il lucchetto e non si {lockedPrice.size === 1 ? 'può' : 'possono'} modificare. Prezza solo le {toPrice.length} voci nuove.</div>}
           Per ogni voce indica il tuo <b>prezzo unitario</b> (IVA esclusa): l'importo si calcola da solo. Puoi aggiungere una nota alla singola voce. Con <b>Scarica PDF</b> puoi scaricare in qualsiasi momento il computo con i prezzi inseriti finora. Quando hai finito clicca <b>Invia allo studio</b> in basso: riceverai anche il PDF dell'offerta inviata.
           {data.snapshot?.ubicazione && <div style={{ marginTop: 6, color: '#8B8178' }}>Ubicazione: {data.snapshot.ubicazione}</div>}
         </div>
@@ -11829,8 +11911,9 @@ function OffertaImpresaView({ token }) {
                 {c.items.map((it) => {
                   const p = priceOf(it.id);
                   const importo = p !== null ? p * parseEuro(it.qty) : null;
+                  const isLocked = lockedPrice.has(String(it.id));
                   return (
-                    <div key={it.id} style={{ display: 'flex', flexWrap: 'wrap', gap: '8px 14px', alignItems: 'flex-start', padding: '11px 16px', borderBottom: '1px solid #F0EAE1' }}>
+                    <div key={it.id} style={{ display: 'flex', flexWrap: 'wrap', gap: '8px 14px', alignItems: 'flex-start', padding: '11px 16px', borderBottom: '1px solid #F0EAE1', background: isLocked ? '#FBF9F6' : undefined }}>
                       <div style={{ flex: '1 1 340px', minWidth: 220 }}>
                         <div style={{ fontSize: 11, color: '#8B8178', fontFamily: 'ui-monospace, monospace' }}>{it.code}</div>
                         <div style={{ fontSize: 13, lineHeight: 1.45 }}>{it.desc}</div>
@@ -11846,8 +11929,10 @@ function OffertaImpresaView({ token }) {
                         <div style={{ fontSize: 13.5, fontVariantNumeric: 'tabular-nums', whiteSpace: 'nowrap' }}>{it.qty} {it.unit}</div>
                       </div>
                       <div style={{ width: 130 }}>
-                        <div style={{ fontSize: 10, color: '#8B8178', textTransform: 'uppercase', letterSpacing: '0.05em', marginBottom: 3 }}>Prezzo unitario €</div>
-                        <input value={prices[it.id] ?? ''} onChange={(e) => setPrices((pr) => ({ ...pr, [it.id]: e.target.value }))} inputMode="decimal" placeholder="0,00" style={{ ...field, textAlign: 'right', fontVariantNumeric: 'tabular-nums', background: p === null ? '#FFFBEA' : '#fff' }} />
+                        <div style={{ fontSize: 10, color: '#8B8178', textTransform: 'uppercase', letterSpacing: '0.05em', marginBottom: 3 }}>{isLocked ? '🔒 Concordato €' : 'Prezzo unitario €'}</div>
+                        {isLocked ? (
+                          <div title="Prezzo già concordato con lo studio: non si può modificare" style={{ ...field, textAlign: 'right', fontVariantNumeric: 'tabular-nums', background: '#F1ECE5', color: '#4A403C', cursor: 'not-allowed' }}>{itNum(p, 2)}</div>
+                        ) : <input value={prices[it.id] ?? ''} onChange={(e) => setPrices((pr) => ({ ...pr, [it.id]: e.target.value }))} inputMode="decimal" placeholder="0,00" style={{ ...field, textAlign: 'right', fontVariantNumeric: 'tabular-nums', background: p === null ? '#FFFBEA' : '#fff' }} />}
                       </div>
                       <div style={{ width: 120, textAlign: 'right' }}>
                         <div style={{ fontSize: 10, color: '#8B8178', textTransform: 'uppercase', letterSpacing: '0.05em' }}>Importo</div>
@@ -11881,7 +11966,7 @@ function OffertaImpresaView({ token }) {
 
       <div style={{ position: 'fixed', left: 0, right: 0, bottom: 0, background: '#fff', borderTop: '1px solid #E3D9CC', padding: '12px 16px', zIndex: 20 }}>
         <div style={{ maxWidth: 1060, margin: '0 auto', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 14, flexWrap: 'wrap' }}>
-          <div style={{ fontSize: 12.5, color: '#8B8178' }}>{filled} di {allItems.length} voci compilate · <b style={{ color: '#2B2321' }}>Totale {formatEuro(total)}</b> IVA esclusa</div>
+          <div style={{ fontSize: 12.5, color: '#8B8178' }}>{filled} di {toPrice.length} voci {lockedPrice.size ? 'da prezzare ' : ''}compilate{lockedPrice.size ? ` · ${lockedPrice.size} già concordate` : ''} · <b style={{ color: '#2B2321' }}>Totale {formatEuro(total)}</b> IVA esclusa</div>
           <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
           <button disabled={pdfBusy} onClick={() => downloadPdf('bozza')} title="Scarica il PDF con i prezzi inseriti finora (anche se non hai finito)" style={{ background: '#fff', color: '#2B2321', border: '1px solid #E3D9CC', borderRadius: 999, padding: '12px 20px', fontSize: 14, fontWeight: 500, cursor: pdfBusy ? 'default' : 'pointer', fontFamily: FONT }}>
             {pdfBusy ? 'Creo il PDF…' : 'Scarica PDF'}
