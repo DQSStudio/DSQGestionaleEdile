@@ -1010,9 +1010,18 @@ function Dashboard({ onNavigate, onOpenProject, projects, listini, activeListino
   );
 }
 
-function ListinoPage({ listini, setListini, activeId, setActiveId, projects, setProjects }) {
+function ListinoPage({ listini, setListini, activeId, setActiveId, projects, setProjects, openImpreseReq, openFornitoriReq }) {
   const active = listini.find((l) => l.id === activeId);
   const [showFornitoreSharing, setShowFornitoreSharing] = useState(false);
+  const [showImprese, setShowImprese] = useState(false);
+  const [pendingImprese, setPendingImprese] = useState(0);
+  React.useEffect(() => { if (openImpreseReq) setShowImprese(true); }, [openImpreseReq]);
+  React.useEffect(() => { if (openFornitoriReq) setShowFornitoreSharing(true); }, [openFornitoriReq]);
+  React.useEffect(() => {
+    let cancelled = false;
+    loadPrezziDaValutare().then((d) => { if (!cancelled) setPendingImprese(d.listini.length); }).catch(() => {});
+    return () => { cancelled = true; };
+  }, [showImprese]);
   const [pendingCount, setPendingCount] = useState(0);
 
   // Solo per mostrare un pallino con il numero di richieste in attesa sul bottone, senza dover aprire il
@@ -1095,6 +1104,12 @@ function ListinoPage({ listini, setListini, activeId, setActiveId, projects, set
           <button onClick={duplicateListino} style={pillBtn}>⧉ Duplica</button>
           <button onClick={renameListino} style={pillBtn}>✎ Rinomina</button>
           <button onClick={deleteListino} style={pillBtn}>🗑 Elimina</button>
+          <button onClick={() => setShowImprese(true)} title="Manda il listino senza prezzi a un'impresa perché lo prezzi" style={{ ...pillBtn, position: 'relative' }}>
+            🏗 Imprese
+            {pendingImprese > 0 && (
+              <span style={{ position: 'absolute', top: -6, right: -6, background: C.maroon, color: C.white, borderRadius: 999, minWidth: 18, height: 18, fontSize: 10, fontWeight: 700, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '0 4px' }}>{pendingImprese}</span>
+            )}
+          </button>
           <button onClick={() => setShowFornitoreSharing(true)} style={{ ...pillBtn, position: 'relative' }}>
             🔗 Fornitori
             {pendingCount > 0 && (
@@ -1117,6 +1132,9 @@ function ListinoPage({ listini, setListini, activeId, setActiveId, projects, set
       )}
       {showFornitoreSharing && (
         <FornitoreSharingModal listini={listini} setListini={setListini} activeId={activeId} onClose={() => setShowFornitoreSharing(false)} />
+      )}
+      {showImprese && (
+        <ListinoImpreseModal listini={listini} setListini={setListini} activeId={activeId} onClose={() => setShowImprese(false)} />
       )}
     </div>
   );
@@ -4583,7 +4601,7 @@ function DashOrdiniDaFare({ projects, defBuf, onOpenProject }) {
   );
 }
 
-function ProjectDetailPage({ project, onBack, onUpdateProject, listini, onUpdateListini, fornitoriCatalog, initialRevisionId, requestPdf, onOpenRilievo, profile, studioSettings }) {
+function ProjectDetailPage({ project, onBack, onUpdateProject, listini, onUpdateListini, fornitoriCatalog, initialRevisionId, requestPdf, onOpenRilievo, profile, studioSettings, openOfferteReq }) {
   const revisions = project.revisions;
   // Identità di chi sta leggendo/modificando ora, per i segnalibri personali nel computo: una persona per
   // voce (email se disponibile, altrimenti il nome) così lo stesso nome digitato due volte non si confonde
@@ -5199,6 +5217,7 @@ function ProjectDetailPage({ project, onBack, onUpdateProject, listini, onUpdate
 
   // --- Offerte imprese: link per far quotare il computo a un'impresa e offerte ricevute ---
   const [showOfferte, setShowOfferte] = useState(false);
+  React.useEffect(() => { if (openOfferteReq) setShowOfferte(true); }, [openOfferteReq]);
   const [pendingOfferte, setPendingOfferte] = useState(0);
   const refreshPendingOfferte = React.useCallback(async () => {
     const { data: l } = await cea.from('computo_offerta_links').select('id').eq('project_id', String(project.id));
@@ -10774,27 +10793,37 @@ function offertaFilterItems(revision, selezione) {
     return true;
   });
 }
-// Revisione approvata da cui deriva quella da inviare (risalendo le copie "forkedFrom"; se la catena non porta a
-// una revisione approvata, l'ultima approvata precedente con voci in comune). null se non ce n'è.
-function offertaBaseApprovata(project, revision) {
-  if (!revision) return null;
+// Revisioni approvate (o in cantiere) da cui può derivare quella da inviare, dalla più probabile: prima quella
+// della catena di copie ("forkedFrom"), poi quella con più voci allo STESSO prezzo impresa (non basta avere le
+// stesse voci: le revisioni di imprese diverse hanno le stesse voci con prezzi diversi), a parità la più recente.
+function offertaBasiApprovate(project, revision) {
+  if (!revision) return [];
   const revs = project?.revisions || [];
   const isAppr = (r) => r && r.status && r.status !== STATUS_OPTIONS[0];
-  if (isAppr(revision)) return null; // si sta inviando proprio la revisione approvata: niente da bloccare
-  const ids = new Set((revision.items || []).filter((it) => it.type !== 'subtotal').map((it) => String(it.id)));
-  const shares = (r) => (r.items || []).some((it) => it.type !== 'subtotal' && ids.has(String(it.id)));
-  const seen = new Set();
-  let cur = revision;
-  while (cur && cur.forkedFrom != null && !seen.has(String(cur.forkedFrom))) {
-    seen.add(String(cur.forkedFrom));
-    const parent = revs.find((r) => String(r.id) === String(cur.forkedFrom));
+  if (isAppr(revision)) return []; // si sta inviando proprio una revisione approvata: niente da bloccare
+  const cur = new Map((revision.items || []).filter((it) => it.type !== 'subtotal').map((it) => [String(it.id), parseEuro(it.unitPriceImpresa)]));
+  const chain = new Set();
+  let c = revision; const seen = new Set();
+  while (c && c.forkedFrom != null && !seen.has(String(c.forkedFrom))) {
+    seen.add(String(c.forkedFrom));
+    const parent = revs.find((r) => String(r.id) === String(c.forkedFrom));
     if (!parent) break;
-    if (isAppr(parent)) return shares(parent) ? parent : null;
-    cur = parent;
+    if (isAppr(parent)) { chain.add(String(parent.id)); break; }
+    c = parent;
   }
-  const idx = revs.findIndex((r) => String(r.id) === String(revision.id));
-  for (let i = (idx >= 0 ? idx : revs.length) - 1; i >= 0; i--) if (isAppr(revs[i]) && shares(revs[i])) return revs[i];
-  return null;
+  return revs.map((r, idx) => {
+    if (!isAppr(r) || String(r.id) === String(revision.id)) return null;
+    let shared = 0; let same = 0;
+    (r.items || []).forEach((it) => {
+      if (it.type === 'subtotal' || !cur.has(String(it.id))) return;
+      shared += 1;
+      if (Math.abs(parseEuro(it.unitPriceImpresa) - cur.get(String(it.id))) < 0.005) same += 1;
+    });
+    return shared ? { rev: r, shared, same, idx, chain: chain.has(String(r.id)) } : null;
+  }).filter(Boolean).sort((a, b) => (b.chain - a.chain) || (b.same - a.same) || (b.idx - a.idx));
+}
+function offertaBaseApprovata(project, revision) {
+  return offertaBasiApprovate(project, revision)[0]?.rev || null;
 }
 // Voci della revisione già presenti (stesso id) nella revisione approvata, con il prezzo impresa approvato.
 function offertaPrezziApprovati(base) {
@@ -10809,6 +10838,7 @@ function buildOffertaSnapshot(project, revision, selezione = null, opzioni = {})
   const parti = getParti(revision);
   const chosen = offertaFilterItems(revision, selezione);
   const approvati = opzioni.prezzate ? offertaPrezziApprovati(opzioni.prezzate) : null;
+  if (approvati && opzioni.soloIds) [...approvati.keys()].forEach((k) => { if (!opzioni.soloIds.has(k)) approvati.delete(k); });
   const lockOf = (it) => (approvati && approvati.has(String(it.id)) ? { locked: true, lockedPrice: Math.round(approvati.get(String(it.id)) * 100) / 100 } : {});
   const toSections = (items, prefix) => buildComputoGroups({ ...revision, items, extraSections: [], categorieDefinite: {} }).map((g) => ({
     name: prefix ? `${prefix} — ${g.name}` : g.name,
@@ -10973,7 +11003,11 @@ function OfferteImpreseModal({ project, revision, onClose, onAcceptOffer }) {
   const [selezione, setSelezione] = useState(() => offertaSelezioneIniziale(revision));
   // Revisione con modifiche a un computo già approvato: si sceglie se mandarla vuota o con le voci già approvate
   // prezzate e bloccate (l'impresa prezza solo le voci aggiunte).
-  const baseApprovata = React.useMemo(() => offertaBaseApprovata(project, revision), [project, revision]);
+  const basiApprovate = React.useMemo(() => offertaBasiApprovate(project, revision), [project, revision]);
+  const [baseId, setBaseId] = useState(null); // null = la più probabile; '__current__' = i prezzi di questo computo
+  const baseApprovata = !basiApprovate.length ? null
+    : baseId === '__current__' ? revision
+      : (basiApprovate.find((b) => String(b.rev.id) === String(baseId))?.rev || basiApprovate[0].rev);
   const [modoPrezzi, setModoPrezzi] = useState('prezzato'); // 'vuoto' | 'prezzato'
   const [justCreated, setJustCreated] = useState(null); // { url, pin, impresa, filtro }
   const [opened, setOpened] = useState(null); // offerta aperta nel dettaglio
@@ -11001,7 +11035,11 @@ function OfferteImpreseModal({ project, revision, onClose, onAcceptOffer }) {
     const impresa = newImpresa.trim();
     if (!impresa) { alert("Scrivi il nome dell'impresa."); return; }
     if (!revision) { alert('Apri prima una revisione del computo.'); return; }
-    const snapshot = buildOffertaSnapshot(project, revision, selezione, { prezzate: baseApprovata && modoPrezzi === 'prezzato' ? baseApprovata : null });
+    const snapshot = buildOffertaSnapshot(project, revision, selezione, {
+      prezzate: baseApprovata && modoPrezzi === 'prezzato' ? baseApprovata : null,
+      // Con "questo computo" si bloccano solo le voci che esistono già in un computo approvato (le nuove restano da prezzare).
+      soloIds: baseApprovata === revision ? new Set(basiApprovate.flatMap((b) => (b.rev.items || []).map((it) => String(it.id)))) : null,
+    });
     if (!snapshot.sections.length) { alert("Scegli almeno una sezione da inviare all'impresa."); return; }
     if (snapshot.prezzate && !snapshot.prezzate.nuove && !confirm('Tutte le voci scelte hanno già un prezzo approvato: l\'impresa non avrà nulla da prezzare. Creare comunque il link?')) return;
     setBusy(true);
@@ -11126,8 +11164,12 @@ function OfferteImpreseModal({ project, revision, onClose, onAcceptOffer }) {
               {revision && baseApprovata && (() => {
                 const approvati = offertaPrezziApprovati(baseApprovata);
                 const chosenItems = offertaFilterItems(revision, selezione);
-                const nOld = chosenItems.filter((it) => approvati.has(String(it.id))).length;
+                const isCurrent = baseApprovata === revision;
+                const oldIds = new Set(basiApprovate.flatMap((b) => (b.rev.items || []).map((it) => String(it.id))));
+                const nOld = chosenItems.filter((it) => (isCurrent ? oldIds.has(String(it.id)) : approvati.has(String(it.id)))).length;
                 const nNew = chosenItems.length - nOld;
+                const diffs = isCurrent ? [] : chosenItems.filter((it) => approvati.has(String(it.id)) && Math.abs(approvati.get(String(it.id)) - parseEuro(it.unitPriceImpresa)) >= 0.005);
+                const baseName = (r) => `${r.customName ? `${r.customName} · ` : ''}${r.label}`;
                 const opt = (val, title, text) => (
                   <label style={{ display: 'flex', gap: 10, alignItems: 'flex-start', padding: '10px 12px', borderRadius: 10, border: `1px solid ${modoPrezzi === val ? C.maroon : C.paleGray}`, background: modoPrezzi === val ? '#FCF6F4' : C.white, cursor: 'pointer' }}>
                     <input type="radio" name="modoPrezzi" checked={modoPrezzi === val} onChange={() => setModoPrezzi(val)} style={{ width: 17, height: 17, accentColor: C.maroon, marginTop: 1, flexShrink: 0 }} />
@@ -11137,9 +11179,23 @@ function OfferteImpreseModal({ project, revision, onClose, onAcceptOffer }) {
                 return (
                   <div style={{ marginTop: 14 }}>
                     <div style={{ fontSize: 12, fontWeight: 600, color: C.black, marginBottom: 4 }}>Prezzi delle voci già approvate</div>
-                    <p style={{ fontSize: 11.5, color: C.gray, margin: '0 0 8px' }}>Questa revisione modifica il computo approvato <b style={{ color: C.black }}>{baseApprovata.customName || baseApprovata.label}</b>: tra le voci scelte, {nVoci(nOld)} {nOld === 1 ? 'viene' : 'vengono'} da lì e {nVoci(nNew)} {nNew === 1 ? 'è nuova' : 'sono nuove'}.</p>
+                    <p style={{ fontSize: 11.5, color: C.gray, margin: '0 0 8px' }}>Questa revisione contiene voci di un computo già approvato: tra le voci scelte, {nVoci(nOld)} {nOld === 1 ? 'viene' : 'vengono'} da lì e {nVoci(nNew)} {nNew === 1 ? 'è nuova' : 'sono nuove'}.</p>
                     <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-                      {opt('prezzato', 'Già prezzato: l\'impresa prezza solo le voci nuove', `Le ${nVoci(nOld)} del computo approvato arrivano con il prezzo impresa approvato e non si possono modificare.`)}
+                      {opt('prezzato', 'Già prezzato: l\'impresa prezza solo le voci nuove', `Le ${nVoci(nOld)} già approvate arrivano con il prezzo bloccato, che l'impresa non può modificare.`)}
+                      {modoPrezzi === 'prezzato' && (
+                        <div style={{ padding: '4px 2px 6px 39px' }}>
+                          <label style={{ display: 'block', fontSize: 11.5, fontWeight: 600, color: C.black, marginBottom: 4 }}>Prezzi bloccati presi da</label>
+                          <select value={isCurrent ? '__current__' : String(baseApprovata.id)} onChange={(e) => setBaseId(e.target.value)} style={{ width: '100%', fontSize: 13, padding: '8px 10px', borderRadius: 8, border: `1px solid ${C.paleGray}`, background: C.white, fontFamily: FONT }}>
+                            {basiApprovate.map((b) => <option key={b.rev.id} value={String(b.rev.id)}>«{baseName(b.rev)}» — {b.same}/{b.shared} prezzi uguali a questo computo</option>)}
+                            <option value="__current__">Questo computo ({baseName(revision)}): i prezzi impresa che vedete ora</option>
+                          </select>
+                          {diffs.length > 0 && (
+                            <p style={{ fontSize: 12, color: C.maroon, margin: '6px 0 0', lineHeight: 1.45 }}>
+                              ⚠ {nVoci(diffs.length)} {diffs.length === 1 ? 'ha' : 'hanno'} in questo computo un prezzo diverso da quello approvato: all'impresa arriva quello approvato. {diffs.slice(0, 4).map((it) => `${it.code || ''} ${formatEuro(approvati.get(String(it.id)))} invece di ${formatEuro(parseEuro(it.unitPriceImpresa))}`).join(' · ')}{diffs.length > 4 ? ' …' : ''}
+                            </p>
+                          )}
+                        </div>
+                      )}
                       {opt('vuoto', 'Vuoto: l\'impresa prezza tutte le voci', 'Nessun prezzo inviato, come per un computo nuovo.')}
                     </div>
                   </div>
@@ -11651,7 +11707,8 @@ async function downloadOffertaPdf({ data, priceOf, notes, referente, email, tele
   // Intestazione
   let y = M + 2;
   doc.setFont('helvetica', 'bold'); doc.setFontSize(16); doc.setTextColor(...INK);
-  doc.text('Offerta per computo metrico', M, y);
+  const isListinoPdf = data?.snapshot?.tipo === 'listino';
+  doc.text(isListinoPdf ? 'Prezzi per listino' : 'Offerta per computo metrico', M, y);
   doc.setFontSize(9); doc.setFont('helvetica', 'bold');
   if (stato === 'inviata') { doc.setTextColor(47, 93, 69); doc.text(`INVIATA ALLO STUDIO${sentAt ? ` IL ${sentAt}` : ''}`, W - M, y, { align: 'right' }); }
   else { doc.setTextColor(...ACC); doc.text('BOZZA - NON ANCORA INVIATA', W - M, y, { align: 'right' }); }
@@ -11694,10 +11751,10 @@ async function downloadOffertaPdf({ data, priceOf, notes, referente, email, tele
         if (it.locked) desc += '\nPrezzo già concordato (computo approvato)';
         if (it.note) desc += `\nNota studio: ${it.note}`;
         if ((notes[it.id] || '').trim()) desc += `\nNota impresa: ${notes[it.id].trim()}`;
-        body.push([it.code || '', desc, it.qty || '', it.unit || '', pz === null ? '-' : eur(pz), a === null ? 'non quotata' : eur(a)]);
+        body.push(isListinoPdf ? [it.code || '', desc, '', it.unit || '', pz === null ? '-' : eur(pz), pz === null ? 'non quotata' : ''] : [it.code || '', desc, it.qty || '', it.unit || '', pz === null ? '-' : eur(pz), a === null ? 'non quotata' : eur(a)]);
       });
     });
-    body.push([{ content: `Totale ${sec.name} IVA esclusa`, colSpan: 5, styles: { halign: 'right', fontStyle: 'bold' } }, { content: eur(secTotal(sec)), styles: { halign: 'right', fontStyle: 'bold', textColor: ACC } }]);
+    if (!isListinoPdf) body.push([{ content: `Totale ${sec.name} IVA esclusa`, colSpan: 5, styles: { halign: 'right', fontStyle: 'bold' } }, { content: eur(secTotal(sec)), styles: { halign: 'right', fontStyle: 'bold', textColor: ACC } }]);
   });
   autoTable(doc, {
     startY: y,
@@ -11718,8 +11775,8 @@ async function downloadOffertaPdf({ data, priceOf, notes, referente, email, tele
     startY: y,
     margin: { left: W / 2 - 10, right: M, bottom: 16 },
     body: [
-      ...sections.map((sec) => [sec.name, eur(secTotal(sec))]),
-      [{ content: 'TOTALE OFFERTA IVA ESCLUSA', styles: { fontStyle: 'bold', fontSize: 10.5, textColor: ACC } }, { content: eur(total), styles: { fontStyle: 'bold', fontSize: 10.5, textColor: ACC } }],
+      ...(isListinoPdf ? [] : sections.map((sec) => [sec.name, eur(secTotal(sec))])),
+      ...(isListinoPdf ? [] : [[{ content: 'TOTALE OFFERTA IVA ESCLUSA', styles: { fontStyle: 'bold', fontSize: 10.5, textColor: ACC } }, { content: eur(total), styles: { fontStyle: 'bold', fontSize: 10.5, textColor: ACC } }]]),
       [{ content: `Voci quotate: ${filled} su ${allItems.length}`, colSpan: 2, styles: { textColor: filled < allItems.length ? ACC : GRAY, fontSize: 8 } }],
     ],
     theme: 'plain',
@@ -11744,6 +11801,417 @@ async function downloadOffertaPdf({ data, priceOf, notes, referente, email, tele
   const d = new Date();
   const stamp = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}_${String(d.getHours()).padStart(2, '0')}${String(d.getMinutes()).padStart(2, '0')}`;
   doc.save(`Offerta_${safe(data.impresaNome)}_${safe(data.projectName)}_${stato === 'inviata' ? 'inviata' : 'bozza'}_${stamp}.pdf`);
+}
+
+// =================== Listino da far prezzare alle imprese ===================
+// Stesso meccanismo dei computi (tabelle computo_offerta_links / computo_offerte, pagina pubblica con link + PIN),
+// ma il link porta il LISTINO senza prezzi: project_id = "listino:<id>", snapshot.tipo = 'listino'. Nello snapshot
+// vanno solo codice, descrizione e unità di misura delle voci scelte (nessun prezzo dello studio). I prezzi
+// ricevuti si applicano al listino voce per voce (id = uid della voce), dopo l'approvazione dello studio.
+const LISTINO_LINK_PREFIX = 'listino:';
+const isListinoLink = (l) => String(l?.project_id || '').startsWith(LISTINO_LINK_PREFIX);
+const listinoLinkId = (l) => Number(String(l?.project_id || '').slice(LISTINO_LINK_PREFIX.length));
+const lcKey = (macro, cat) => `${macro}\u0001${cat}`;
+
+function buildListinoSnapshot(listino, selected) {
+  let tot = 0;
+  const sections = (listino?.macros || []).map((m) => ({
+    name: m.name,
+    categorie: (m.categorie || []).filter((c) => selected.has(lcKey(m.name, c.name))).flatMap((c) => {
+      const sottos = (c.sottocategorie || []).filter((s) => (s.voci || []).length);
+      return sottos.map((s) => ({
+        name: sottos.length > 1 || (s.name && s.name !== 'Generale') ? `${c.name} › ${s.name}` : c.name,
+        items: s.voci.map((v) => ({ id: String(v.uid || v.code), code: v.code || '', desc: v.desc || '', qty: '1', unit: v.unit || '', note: '' })),
+      }));
+    }),
+  })).filter((sec) => sec.categorie.length);
+  (listino?.macros || []).forEach((m) => (m.categorie || []).forEach((c) => (c.sottocategorie || []).forEach((s) => { tot += (s.voci || []).length; })));
+  const voci = sections.reduce((n, sec) => n + sec.categorie.reduce((k, c) => k + c.items.length, 0), 0);
+  return { tipo: 'listino', listinoId: listino.id, listinoNome: listino.name, noteInizio: '', noteFine: '', ubicazione: '', sections, filtro: { parziale: voci < tot, voci, totaleVoci: tot, macrosezioni: sections.map((s) => s.name), parti: [] } };
+}
+
+// Posizione di una voce nel listino a partire dall'id dello snapshot (uid, oppure codice per sicurezza).
+function findListinoVoce(listino, id) {
+  const macros = listino?.macros || [];
+  for (let mi = 0; mi < macros.length; mi++) {
+    const cats = macros[mi].categorie || [];
+    for (let ci = 0; ci < cats.length; ci++) {
+      const sots = cats[ci].sottocategorie || [];
+      for (let si = 0; si < sots.length; si++) {
+        const vs = sots[si].voci || [];
+        for (let vi = 0; vi < vs.length; vi++) if (String(vs[vi].uid) === String(id)) return [mi, ci, si, vi];
+      }
+    }
+  }
+  return null;
+}
+
+function ListinoImpreseModal({ listini, setListini, activeId, onClose }) {
+  const [tab, setTab] = useState('ricevuti');
+  const [links, setLinks] = useState(null);
+  const [offerte, setOfferte] = useState(null);
+  const [userId, setUserId] = useState(null);
+  const [listinoId, setListinoId] = useState(activeId);
+  const [impresa, setImpresa] = useState('');
+  const listino = listini.find((l) => l.id === listinoId) || listini[0];
+  const allKeys = (l) => (l?.macros || []).flatMap((m) => (m.categorie || []).filter((c) => (c.sottocategorie || []).some((s) => (s.voci || []).length)).map((c) => lcKey(m.name, c.name)));
+  const [selected, setSelected] = useState(() => new Set(allKeys(listino)));
+  const [open, setOpen] = useState({});
+  const [justCreated, setJustCreated] = useState(null);
+  const [opened, setOpened] = useState(null);
+  const [busy, setBusy] = useState(false);
+
+  const reload = async () => {
+    const { data: l } = await cea.from('computo_offerta_links').select('*').like('project_id', `${LISTINO_LINK_PREFIX}%`).order('created_at', { ascending: false });
+    setLinks(l || []);
+    const ids = (l || []).map((x) => x.id);
+    if (!ids.length) { setOfferte([]); return; }
+    const { data: o } = await cea.from('computo_offerte').select('*').in('link_id', ids).order('submitted_at', { ascending: false });
+    setOfferte(o || []);
+  };
+  React.useEffect(() => { reload(); supabase.auth.getUser().then(({ data }) => setUserId(data.user?.id || null)); }, []);
+  const linkOf = (id) => (links || []).find((l) => l.id === id);
+  const listinoNome = (l) => listini.find((x) => x.id === listinoLinkId(l))?.name || l?.project_name || 'Listino eliminato';
+
+  const changeListino = (id) => { setListinoId(id); const l = listini.find((x) => x.id === id); setSelected(new Set(allKeys(l))); };
+  const toggleKeys = (keys, on) => setSelected((prev) => { const s = new Set(prev); keys.forEach((k) => (on ? s.add(k) : s.delete(k))); return s; });
+  const shareText = (nome, url, pin) => `Buongiorno,\nle inviamo il nostro listino da prezzare (${listino?.name || ''}).\nApra il link, inserisca il PIN e indichi il suo prezzo unitario per ogni voce, poi clicchi "Invia allo studio".\n\nLink: ${url}\nPIN: ${pin}\n\nGrazie`;
+  const copy = (text) => navigator.clipboard?.writeText(text).then(() => alert('Copiato negli appunti.')).catch(() => window.prompt('Copia il testo:', text));
+
+  const createLink = async () => {
+    const nome = impresa.trim();
+    if (!nome) { alert("Scrivi il nome dell'impresa."); return; }
+    const snapshot = buildListinoSnapshot(listino, selected);
+    if (!snapshot.sections.length) { alert('Scegli almeno una sezione con delle voci.'); return; }
+    setBusy(true);
+    const token = crypto.randomUUID ? crypto.randomUUID().replace(/-/g, '') : `${Date.now().toString(36)}${Math.random().toString(36).slice(2)}`;
+    const pin = String(Math.floor(100000 + Math.random() * 900000));
+    const { error } = await cea.from('computo_offerta_links').insert({
+      token, pin, project_id: `${LISTINO_LINK_PREFIX}${listino.id}`, project_name: listino.name, revision_id: null, revision_label: 'Listino', impresa_nome: nome, snapshot,
+    });
+    setBusy(false);
+    if (error) { alert('Creazione del link non riuscita: ' + error.message); return; }
+    setJustCreated({ url: offertaUrl(token), pin, impresa: nome, filtro: snapshot.filtro });
+    setImpresa('');
+    reload();
+  };
+  const toggleLink = async (link) => {
+    if (link.active && !confirm(`Disattivare il link di "${link.impresa_nome}"? L'impresa non potrà più aprirlo né inviare prezzi.`)) return;
+    await cea.from('computo_offerta_links').update({ active: !link.active }).eq('id', link.id);
+    reload();
+  };
+  const setStatus = async (o, status) => {
+    const { error } = await cea.from('computo_offerte').update({ status, reviewed_at: new Date().toISOString(), reviewed_by: userId }).eq('id', o.id);
+    if (error) alert("Non sono riuscito ad aggiornare lo stato dell'offerta: " + error.message);
+  };
+  const reject = async (o) => {
+    if (!confirm(`Rifiutare i prezzi di "${o.impresa_nome}"? Il listino resta com'è.`)) return;
+    setBusy(true); await setStatus(o, 'rejected'); setBusy(false); setOpened(null); reload();
+  };
+  const apply = async (o, ids, clienteMode, ricarico) => {
+    const link = linkOf(o.link_id);
+    const lid = listinoLinkId(link);
+    const target = listini.find((l) => l.id === lid);
+    if (!target) { alert('Il listino di questo link non esiste più.'); return; }
+    const prezzi = new Map((o.prezzi || []).map((p) => [String(p.id), Number(p.price) || 0]));
+    const next = structuredClone(listini);
+    const tl = next.find((l) => l.id === lid);
+    let n = 0;
+    ids.forEach((id) => {
+      const path = findListinoVoce(tl, id);
+      if (!path || !prezzi.has(String(id))) return;
+      const [mi, ci, si, vi] = path;
+      const v = tl.macros[mi].categorie[ci].sottocategorie[si].voci[vi];
+      v.priceImpresa = itNum(prezzi.get(String(id)), 2);
+      if (clienteMode === 'ricarico') v.priceCliente = `=impresa*${Math.round((1 + (Number(String(ricarico).replace(',', '.')) || 0) / 100) * 10000) / 10000}`;
+      v.updatedAt = new Date().toISOString();
+      n += 1;
+    });
+    if (!n) { alert('Nessuna voce da aggiornare (forse le voci sono state eliminate dal listino).'); return; }
+    setBusy(true);
+    setListini(next);
+    await setStatus(o, 'accepted');
+    setBusy(false);
+    alert(`Aggiornate ${n} voci del listino «${target.name}».`);
+    setOpened(null);
+    reload();
+  };
+
+  const pending = (offerte || []).filter((o) => o.status === 'pending');
+  const statusChip = (st) => {
+    const map = { pending: ['Da valutare', '#5A4E47', '#F1ECE6'], accepted: ['Applicati', '#2F5D45', '#E7F0EA'], rejected: ['Rifiutati', '#862D2D', '#F4EAEA'] };
+    const [label, color, bg] = map[st] || [st, C.gray, '#F1ECE6'];
+    return <span style={{ fontSize: 11, fontWeight: 600, color, background: bg, borderRadius: 999, padding: '3px 9px', whiteSpace: 'nowrap' }}>{label}</span>;
+  };
+  const tabBtn = (key, label) => <button onClick={() => setTab(key)} style={{ border: 'none', background: tab === key ? C.black : 'transparent', color: tab === key ? C.white : C.darkGray, borderRadius: 999, padding: '7px 14px', fontSize: 12.5, fontWeight: 500, cursor: 'pointer', fontFamily: FONT }}>{label}</button>;
+  const input = { width: '100%', boxSizing: 'border-box', border: `1px solid ${C.paleGray}`, borderRadius: 10, padding: '9px 11px', fontSize: 13, fontFamily: FONT };
+  const linkBtn = { border: 'none', background: 'transparent', color: C.maroon, fontSize: 12, fontWeight: 600, cursor: 'pointer', padding: 0, fontFamily: FONT };
+
+  if (opened) {
+    return <ListinoOffertaDettaglio offerta={opened} link={linkOf(opened.link_id)} listini={listini} busy={busy} onBack={() => setOpened(null)} onReject={() => reject(opened)} onApply={(ids, mode, ric) => apply(opened, ids, mode, ric)} />;
+  }
+
+  const groups = (listino?.macros || []).map((m) => ({ name: m.name, cats: (m.categorie || []).map((c) => ({ name: c.name, n: (c.sottocategorie || []).reduce((k, s) => k + (s.voci || []).length, 0) })).filter((c) => c.n) })).filter((g) => g.cats.length);
+  const nChosen = groups.reduce((n, g) => n + g.cats.reduce((k, c) => k + (selected.has(lcKey(g.name, c.name)) ? c.n : 0), 0), 0);
+  const nTot = groups.reduce((n, g) => n + g.cats.reduce((k, c) => k + c.n, 0), 0);
+
+  return createPortal(
+    <div onClick={onClose} style={{ position: 'fixed', inset: 0, background: 'rgba(5,5,5,0.5)', display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 200, padding: 16 }}>
+      <div onClick={(e) => e.stopPropagation()} style={{ background: C.white, borderRadius: 16, padding: 22, width: 720, maxWidth: '100%', maxHeight: '92vh', overflowY: 'auto', fontFamily: FONT }}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 12, marginBottom: 14 }}>
+          <div>
+            <h2 style={{ fontSize: 19, fontWeight: 600, margin: 0, color: C.black }}>Listino da far prezzare alle imprese</h2>
+            <p style={{ fontSize: 12, color: C.gray, margin: '4px 0 0' }}>Mandate le voci del listino, senza prezzi: l'impresa indica i suoi prezzi unitari e voi decidete quali applicare.</p>
+          </div>
+          <button onClick={onClose} style={{ border: 'none', background: 'transparent', fontSize: 20, color: C.gray, cursor: 'pointer', lineHeight: 1 }}>×</button>
+        </div>
+        <div style={{ display: 'inline-flex', gap: 4, background: '#F4F0EA', borderRadius: 999, padding: 4, marginBottom: 16, flexWrap: 'wrap' }}>
+          {tabBtn('ricevuti', `Prezzi ricevuti${pending.length ? ` (${pending.length})` : ''}`)}
+          {tabBtn('invia', "Invia a un'impresa")}
+        </div>
+
+        {tab === 'ricevuti' && (offerte === null ? <p style={{ fontSize: 13, color: C.gray }}>Caricamento…</p> : offerte.length === 0 ? (
+          <div style={{ border: `1px dashed ${C.paleGray}`, borderRadius: 12, padding: 18, fontSize: 13, color: C.gray, textAlign: 'center' }}>
+            Nessun listino prezzato ricevuto. Vai su <b style={{ color: C.black, cursor: 'pointer' }} onClick={() => setTab('invia')}>Invia a un'impresa</b> per creare il link.
+          </div>
+        ) : (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+            {offerte.map((o) => {
+              const link = linkOf(o.link_id);
+              return (
+                <div key={o.id} style={{ display: 'flex', alignItems: 'center', gap: 12, border: `1px solid ${o.status === 'pending' ? C.maroon : C.paleGray}`, borderRadius: 12, padding: '11px 14px', flexWrap: 'wrap' }}>
+                  <div style={{ flex: '1 1 220px', minWidth: 0 }}>
+                    <div style={{ fontSize: 14, fontWeight: 600, color: C.black }}>{o.impresa_nome || link?.impresa_nome}</div>
+                    <div style={{ fontSize: 11.5, color: C.gray }}>{listinoNome(link)} · {(o.prezzi || []).length} prezzi · inviati il {new Date(o.submitted_at).toLocaleString('it-IT', { day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit' })}</div>
+                  </div>
+                  {statusChip(o.status)}
+                  <button onClick={() => setOpened(o)} style={{ border: `1px solid ${C.paleGray}`, background: C.white, borderRadius: 999, padding: '6px 13px', fontSize: 12, fontWeight: 500, cursor: 'pointer' }}>{o.status === 'pending' ? 'Apri e valuta' : 'Vedi'}</button>
+                </div>
+              );
+            })}
+          </div>
+        ))}
+
+        {tab === 'invia' && (
+          <>
+            <div style={{ background: '#FAF8F4', border: `1px solid ${C.paleGray}`, borderRadius: 12, padding: 14, marginBottom: 16 }}>
+              <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', marginBottom: 12 }}>
+                <div style={{ flex: '1 1 200px' }}>
+                  <label style={{ display: 'block', fontSize: 11, fontWeight: 600, color: C.black, marginBottom: 5 }}>Listino</label>
+                  <select value={listino?.id} onChange={(e) => changeListino(Number(e.target.value))} style={input}>{listini.map((l) => <option key={l.id} value={l.id}>{l.name}</option>)}</select>
+                </div>
+                <div style={{ flex: '1 1 240px' }}>
+                  <label style={{ display: 'block', fontSize: 11, fontWeight: 600, color: C.black, marginBottom: 5 }}>Nome dell'impresa</label>
+                  <input value={impresa} onChange={(e) => setImpresa(e.target.value)} onKeyDown={(e) => e.key === 'Enter' && createLink()} placeholder="Es. Edil Rossi S.r.l." style={input} />
+                </div>
+              </div>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, marginBottom: 6, flexWrap: 'wrap' }}>
+                <div style={{ fontSize: 12, fontWeight: 600, color: C.black }}>Sezioni da inviare</div>
+                <div style={{ display: 'flex', gap: 14 }}>
+                  <button style={linkBtn} onClick={() => toggleKeys(allKeys(listino), true)}>Seleziona tutte</button>
+                  <button style={linkBtn} onClick={() => toggleKeys(allKeys(listino), false)}>Nessuna</button>
+                </div>
+              </div>
+              <div style={{ border: `1px solid ${C.paleGray}`, borderRadius: 10, background: C.white, maxHeight: 320, overflowY: 'auto' }}>
+                {groups.map((g, gi) => {
+                  const keys = g.cats.map((c) => lcKey(g.name, c.name));
+                  const nOn = keys.filter((k) => selected.has(k)).length;
+                  const all = nOn === keys.length; const some = nOn > 0 && !all;
+                  const nItems = g.cats.reduce((k, c) => k + (selected.has(lcKey(g.name, c.name)) ? c.n : 0), 0);
+                  const isOpen = !!open[g.name];
+                  return (
+                    <div key={g.name} style={{ borderTop: gi ? `1px solid ${C.paleGray}` : 'none' }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '10px 12px' }}>
+                        <input type="checkbox" checked={all} ref={(el) => { if (el) el.indeterminate = some; }} onChange={() => toggleKeys(keys, !all)} style={{ width: 18, height: 18, accentColor: C.maroon, cursor: 'pointer', flexShrink: 0 }} />
+                        <span onClick={() => toggleKeys(keys, !all)} style={{ flex: 1, minWidth: 0, fontSize: 13.5, fontWeight: 600, color: C.black, cursor: 'pointer' }}>{g.name}</span>
+                        <span style={{ fontSize: 12, color: C.gray, whiteSpace: 'nowrap' }}>{nOn ? nVoci(nItems) : 'esclusa'}</span>
+                        {g.cats.length > 1 && <button onClick={() => setOpen((o) => ({ ...o, [g.name]: !isOpen }))} style={{ ...linkBtn, color: C.darkGray, fontWeight: 500 }}>{isOpen ? 'Chiudi ▴' : `Categorie (${nOn}/${g.cats.length}) ▾`}</button>}
+                      </div>
+                      {isOpen && g.cats.map((c) => {
+                        const k = lcKey(g.name, c.name); const on = selected.has(k);
+                        return (
+                          <label key={c.name} style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '7px 12px 7px 40px', cursor: 'pointer', background: '#FCFAF7' }}>
+                            <input type="checkbox" checked={on} onChange={() => toggleKeys([k], !on)} style={{ width: 18, height: 18, accentColor: C.maroon, cursor: 'pointer', flexShrink: 0 }} />
+                            <span style={{ flex: 1, fontSize: 13, color: C.black }}>{c.name}</span>
+                            <span style={{ fontSize: 12, color: C.gray }}>{nVoci(c.n)}</span>
+                          </label>
+                        );
+                      })}
+                    </div>
+                  );
+                })}
+              </div>
+              <p style={{ fontSize: 12.5, color: nChosen ? C.darkGray : C.maroon, margin: '8px 0 12px', fontWeight: 500 }}>{nChosen ? `L'impresa riceverà ${nVoci(nChosen)} su ${nTot}: codice, descrizione e unità di misura, nessun prezzo.` : 'Nessuna voce selezionata: scegli almeno una sezione.'}</p>
+              <button disabled={busy} onClick={createLink} style={{ border: 'none', background: C.maroon, color: C.white, borderRadius: 999, padding: '10px 18px', fontSize: 13, fontWeight: 600, cursor: 'pointer' }}>Crea link</button>
+            </div>
+            {justCreated && (
+              <div style={{ border: `1px solid ${C.maroon}`, borderRadius: 12, padding: 14, marginBottom: 16 }}>
+                <div style={{ fontSize: 13, fontWeight: 600, color: C.black, marginBottom: 6 }}>Link per {justCreated.impresa} pronto</div>
+                <div style={{ fontSize: 12, color: C.darkGray, wordBreak: 'break-all', marginBottom: 4 }}>{justCreated.url}</div>
+                <div style={{ fontSize: 13, color: C.black, marginBottom: 10 }}>PIN: <b style={{ letterSpacing: '0.15em' }}>{justCreated.pin}</b></div>
+                <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                  <button onClick={() => copy(shareText(justCreated.impresa, justCreated.url, justCreated.pin))} style={{ border: 'none', background: C.black, color: C.white, borderRadius: 999, padding: '7px 14px', fontSize: 12, fontWeight: 600, cursor: 'pointer' }}>Copia messaggio con link e PIN</button>
+                  <button onClick={() => copy(justCreated.url)} style={{ border: `1px solid ${C.paleGray}`, background: C.white, borderRadius: 999, padding: '7px 14px', fontSize: 12, cursor: 'pointer' }}>Copia solo link</button>
+                </div>
+              </div>
+            )}
+            <p style={{ fontSize: 12, fontWeight: 600, color: C.black, margin: '0 0 8px' }}>Link del listino creati</p>
+            {links === null ? <p style={{ fontSize: 13, color: C.gray }}>Caricamento…</p> : links.length === 0 ? <p style={{ fontSize: 12.5, color: C.gray }}>Nessun link ancora.</p> : (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                {links.map((l) => (
+                  <div key={l.id} style={{ display: 'flex', alignItems: 'center', gap: 10, borderBottom: `1px solid ${C.paleGray}`, padding: '8px 0', flexWrap: 'wrap', opacity: l.active ? 1 : 0.55 }}>
+                    <div style={{ flex: '1 1 200px', minWidth: 0 }}>
+                      <div style={{ fontSize: 13, fontWeight: 600, color: C.black }}>{l.impresa_nome}</div>
+                      <div style={{ fontSize: 11.5, color: C.gray }}>{listinoNome(l)} · PIN {l.pin} · {l.active ? 'attivo' : 'disattivato'}</div>
+                      <div style={{ fontSize: 11.5, color: C.darkGray }}>{l.snapshot?.filtro?.parziale ? `${nVoci(l.snapshot.filtro.voci)} su ${l.snapshot.filtro.totaleVoci} · ${l.snapshot.filtro.macrosezioni.join(', ')}` : 'Listino completo'}</div>
+                    </div>
+                    <button onClick={() => copy(shareText(l.impresa_nome, offertaUrl(l.token), l.pin))} style={{ border: `1px solid ${C.paleGray}`, background: C.white, borderRadius: 999, padding: '5px 11px', fontSize: 11.5, cursor: 'pointer' }}>Copia link e PIN</button>
+                    <button onClick={() => toggleLink(l)} style={{ border: `1px solid ${C.paleGray}`, background: C.white, borderRadius: 999, padding: '5px 11px', fontSize: 11.5, cursor: 'pointer', color: l.active ? C.maroon : C.black }}>{l.active ? 'Disattiva' : 'Riattiva'}</button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </>
+        )}
+      </div>
+    </div>,
+    document.body,
+  );
+}
+
+function ListinoOffertaDettaglio({ offerta, link, listini, busy, onBack, onReject, onApply }) {
+  const listino = listini.find((l) => l.id === listinoLinkId(link));
+  const prezzi = new Map((offerta.prezzi || []).map((p) => [String(p.id), p]));
+  const rows = [];
+  (link?.snapshot?.sections || []).forEach((sec) => sec.categorie.forEach((c) => c.items.forEach((it) => {
+    const p = prezzi.get(String(it.id));
+    if (!p) return;
+    const path = listino ? findListinoVoce(listino, it.id) : null;
+    const v = path ? listino.macros[path[0]].categorie[path[1]].sottocategorie[path[2]].voci[path[3]] : null;
+    const attuale = v ? parseEuro(v.priceImpresa) : null;
+    const nuovo = Number(p.price) || 0;
+    rows.push({ id: String(it.id), sec: sec.name, cat: c.name, code: v?.code || it.code, desc: v?.desc || it.desc, unit: v?.unit || it.unit, attuale, nuovo, note: p.note, exists: !!v, fixedCliente: v ? !String(v.priceCliente || '').trim().startsWith('=') && String(v.priceCliente || '').trim() !== '' : false });
+  })));
+  const pending = offerta.status === 'pending';
+  const [sel, setSel] = useState(() => new Set(rows.filter((r) => r.exists && (r.attuale === null || Math.abs(r.attuale - r.nuovo) > 0.004)).map((r) => r.id)));
+  const [clienteMode, setClienteMode] = useState('keep');
+  const [ricarico, setRicarico] = useState('30');
+  const nFixed = rows.filter((r) => sel.has(r.id) && r.fixedCliente).length;
+  const th = { textAlign: 'left', fontSize: 10, textTransform: 'uppercase', letterSpacing: 0.4, color: C.gray, fontWeight: 600, padding: '6px 6px', borderBottom: `1.5px solid ${C.black}`, background: C.white, position: 'sticky', top: 0 };
+  const td = { padding: '7px 6px', fontSize: 12, borderBottom: `1px solid ${C.paleGray}`, verticalAlign: 'top' };
+  const num = { ...td, textAlign: 'right', whiteSpace: 'nowrap', fontVariantNumeric: 'tabular-nums' };
+  let lastSec = null; let lastCat = null;
+  return createPortal(
+    <div style={{ position: 'fixed', inset: 0, background: 'rgba(5,5,5,0.5)', display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 200, padding: 16, fontFamily: FONT }}>
+      <div style={{ background: C.white, borderRadius: 16, padding: 22, width: 900, maxWidth: '100%', maxHeight: '92vh', display: 'flex', flexDirection: 'column' }}>
+        <button onClick={onBack} style={{ alignSelf: 'flex-start', border: 'none', background: 'transparent', color: C.gray, fontSize: 12, cursor: 'pointer', padding: 0, marginBottom: 4 }}>← Prezzi ricevuti</button>
+        <h2 style={{ fontSize: 19, fontWeight: 600, margin: 0, color: C.black }}>Prezzi di {offerta.impresa_nome} sul listino «{listino?.name || link?.project_name}»</h2>
+        <p style={{ fontSize: 12, color: C.gray, margin: '4px 0 10px' }}>{rows.length} prezzi · {[offerta.referente, offerta.email, offerta.telefono].filter(Boolean).join(' · ') || 'nessun referente indicato'}</p>
+        {offerta.note && <div style={{ background: '#FAF8F4', borderLeft: `3px solid ${C.maroon}`, padding: '8px 12px', fontSize: 12.5, color: C.darkGray, whiteSpace: 'pre-wrap', marginBottom: 10 }}>{offerta.note}</div>}
+        {!listino && <p style={{ fontSize: 12.5, color: C.maroon }}>Il listino di questo link è stato eliminato: i prezzi non si possono applicare.</p>}
+        <div style={{ overflow: 'auto', flex: 1, minHeight: 0, border: `1px solid ${C.paleGray}`, borderRadius: 12 }}>
+          <table style={{ width: '100%', borderCollapse: 'collapse', minWidth: 640 }}>
+            <thead><tr>
+              {pending && <th style={{ ...th, width: 30 }}><input type="checkbox" checked={sel.size > 0 && rows.filter((r) => r.exists).every((r) => sel.has(r.id))} onChange={(e) => setSel(e.target.checked ? new Set(rows.filter((r) => r.exists).map((r) => r.id)) : new Set())} /></th>}
+              <th style={th}>Codice</th><th style={th}>Descrizione</th><th style={th}>U.M.</th><th style={{ ...th, textAlign: 'right' }}>Prezzo attuale</th><th style={{ ...th, textAlign: 'right' }}>Prezzo impresa</th><th style={{ ...th, textAlign: 'right' }}>Diff.</th>
+            </tr></thead>
+            <tbody>
+              {rows.map((r) => {
+                const head = [];
+                if (r.sec !== lastSec) { head.push(<tr key={`s${r.id}`}><td colSpan={7} style={{ ...td, background: '#F4EAEA', color: C.maroon, fontWeight: 700, textTransform: 'uppercase', fontSize: 11.5 }}>{r.sec}</td></tr>); lastSec = r.sec; lastCat = null; }
+                if (r.cat !== lastCat) { head.push(<tr key={`c${r.id}`}><td colSpan={7} style={{ ...td, background: '#F6F3EE', fontWeight: 600 }}>{r.cat}</td></tr>); lastCat = r.cat; }
+                const diff = r.attuale ? ((r.nuovo - r.attuale) / r.attuale) * 100 : null;
+                return (
+                  <React.Fragment key={r.id}>
+                    {head}
+                    <tr style={{ opacity: r.exists ? 1 : 0.5 }}>
+                      {pending && <td style={td}><input type="checkbox" disabled={!r.exists} checked={sel.has(r.id)} onChange={() => setSel((s) => { const n = new Set(s); if (n.has(r.id)) n.delete(r.id); else n.add(r.id); return n; })} /></td>}
+                      <td style={{ ...td, color: C.gray, fontSize: 11 }}>{r.code}</td>
+                      <td style={td}>{r.desc}{!r.exists && <div style={{ fontSize: 11, color: C.maroon }}>Voce non più nel listino</div>}{r.note && <div style={{ fontSize: 11, color: C.maroon, fontStyle: 'italic', marginTop: 3 }}>Nota impresa: {r.note}</div>}</td>
+                      <td style={{ ...td, color: C.gray }}>{r.unit}</td>
+                      <td style={{ ...num, color: C.gray }}>{r.attuale !== null ? formatEuro(r.attuale) : '—'}</td>
+                      <td style={{ ...num, fontWeight: 600 }}>{formatEuro(r.nuovo)}</td>
+                      <td style={{ ...num, color: diff === null ? C.gray : diff > 0.005 ? '#A3261B' : diff < -0.005 ? '#226B42' : C.gray }}>{diff === null ? '—' : `${diff > 0 ? '+' : ''}${itNum(diff, 1)}%`}</td>
+                    </tr>
+                  </React.Fragment>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+        {pending ? (
+          <div style={{ marginTop: 12 }}>
+            <div style={{ fontSize: 12, fontWeight: 600, color: C.black, marginBottom: 6 }}>Prezzo cliente delle voci aggiornate</div>
+            <div style={{ display: 'flex', gap: 14, flexWrap: 'wrap', alignItems: 'center', fontSize: 13 }}>
+              <label style={{ display: 'flex', gap: 6, alignItems: 'center', cursor: 'pointer' }}><input type="radio" checked={clienteMode === 'keep'} onChange={() => setClienteMode('keep')} /> Lascialo com'è</label>
+              <label style={{ display: 'flex', gap: 6, alignItems: 'center', cursor: 'pointer' }}><input type="radio" checked={clienteMode === 'ricarico'} onChange={() => setClienteMode('ricarico')} /> Prezzo impresa +</label>
+              <input value={ricarico} onChange={(e) => setRicarico(e.target.value)} onFocus={() => setClienteMode('ricarico')} style={{ width: 60, fontSize: 13, padding: '5px 8px', borderRadius: 8, border: `1px solid ${C.paleGray}` }} /> %
+            </div>
+            {clienteMode === 'keep' && nFixed > 0 && <p style={{ fontSize: 12, color: C.maroon, margin: '6px 0 0' }}>{nFixed} {nFixed === 1 ? 'voce ha' : 'voci hanno'} un prezzo cliente fisso: non cambierà. Le voci con una formula (es. =impresa*1.3) si aggiornano da sole.</p>}
+            <div style={{ display: 'flex', gap: 8, justifyContent: 'flex-end', marginTop: 12, flexWrap: 'wrap' }}>
+              <button disabled={busy} onClick={onReject} style={{ border: `1px solid ${C.paleGray}`, background: C.white, color: C.maroon, borderRadius: 999, padding: '9px 16px', fontSize: 13, fontWeight: 600, cursor: 'pointer' }}>Rifiuta</button>
+              <button disabled={busy || !sel.size || !listino} onClick={() => onApply([...sel], clienteMode, ricarico)} style={{ border: 'none', background: C.maroon, color: C.white, borderRadius: 999, padding: '9px 18px', fontSize: 13, fontWeight: 600, cursor: 'pointer', opacity: sel.size && listino ? 1 : 0.5 }}>Applica {nVoci(sel.size)} al listino</button>
+            </div>
+            <p style={{ fontSize: 11.5, color: C.gray, margin: '6px 0 0', textAlign: 'right' }}>I nuovi prezzi si aggiornano anche nei computi in attesa di approvazione che usano queste voci.</p>
+          </div>
+        ) : <p style={{ fontSize: 12.5, color: C.gray, marginTop: 10 }}>{offerta.status === 'accepted' ? 'Prezzi già applicati al listino.' : 'Prezzi rifiutati.'}</p>}
+      </div>
+    </div>,
+    document.body,
+  );
+}
+
+// Avviso all'apertura del programma: prezzi ricevuti (computi e listini prezzati dalle imprese, proposte dei
+// fornitori) che aspettano un'approvazione o un rifiuto. Ricompare a ogni apertura finché ce ne sono.
+async function loadPrezziDaValutare() {
+  const [{ data: offs }, { data: lks }, forn] = await Promise.all([
+    cea.from('computo_offerte').select('id,link_id,impresa_nome,totale,submitted_at,prezzi').eq('status', 'pending').order('submitted_at', { ascending: false }),
+    cea.from('computo_offerta_links').select('id,project_id,project_name,impresa_nome,revision_label'),
+    cea.from('fornitore_submissions').select('id', { count: 'exact', head: true }).eq('status', 'pending'),
+  ]);
+  const linkById = new Map((lks || []).map((l) => [l.id, l]));
+  const items = (offs || []).map((o) => ({ o, link: linkById.get(o.link_id) })).filter((x) => x.link);
+  return {
+    computi: items.filter((x) => !isListinoLink(x.link)),
+    listini: items.filter((x) => isListinoLink(x.link)),
+    fornitori: forn?.count || 0,
+  };
+}
+const prezziDaValutareCount = (d) => (d ? d.computi.length + d.listini.length + (d.fornitori ? 1 : 0) : 0);
+
+function PrezziDaValutareModal({ data, projects, onClose, onOpenComputo, onOpenListino, onOpenFornitori }) {
+  const when = (s) => new Date(s).toLocaleString('it-IT', { day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit' });
+  const row = (key, title, sub, onOpen, extra) => (
+    <div key={key} style={{ display: 'flex', alignItems: 'center', gap: 12, border: `1px solid ${C.paleGray}`, borderRadius: 12, padding: '11px 14px', flexWrap: 'wrap', background: '#fff' }}>
+      <div style={{ flex: '1 1 220px', minWidth: 0 }}>
+        <div style={{ fontSize: 14, fontWeight: 600, color: C.black }}>{title}</div>
+        <div style={{ fontSize: 12, color: C.gray, marginTop: 2 }}>{sub}</div>
+      </div>
+      {extra}
+      <button onClick={onOpen} style={{ border: 'none', background: C.maroon, color: '#fff', borderRadius: 999, padding: '7px 14px', fontSize: 12.5, fontWeight: 600, cursor: 'pointer', fontFamily: FONT }}>Apri e valuta</button>
+    </div>
+  );
+  return createPortal(
+    <div onClick={onClose} style={{ position: 'fixed', inset: 0, background: 'rgba(5,5,5,0.5)', display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 260, padding: 16, fontFamily: FONT }}>
+      <div onClick={(e) => e.stopPropagation()} style={{ background: C.white, borderRadius: 18, padding: 22, width: 620, maxWidth: '100%', maxHeight: '90vh', overflowY: 'auto' }}>
+        <div style={{ fontSize: 11, letterSpacing: '.16em', textTransform: 'uppercase', color: C.maroon, fontWeight: 700 }}>🔔 Prezzi ricevuti</div>
+        <h2 style={{ fontSize: 21, fontWeight: 600, margin: '4px 0 4px', color: C.black }}>Ci sono prezzi da approvare o rifiutare</h2>
+        <p style={{ fontSize: 13, color: C.darkGray, margin: '0 0 14px', lineHeight: 1.5 }}>Questo avviso compare a ogni apertura di Quant finché i prezzi ricevuti non vengono approvati o rifiutati.</p>
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+          {data.computi.map(({ o, link }) => {
+            const p = projects.find((x) => String(x.id) === String(link.project_id));
+            return row(o.id, `${o.impresa_nome || link.impresa_nome} · computo`, `${p?.name || link.project_name || 'Progetto'}${link.revision_label ? ` · ${link.revision_label}` : ''} · ricevuto il ${when(o.submitted_at)}`, () => onOpenComputo(p, link), <b style={{ fontSize: 14, color: C.black, whiteSpace: 'nowrap' }}>{formatEuro(Number(o.totale) || 0)}</b>);
+          })}
+          {data.listini.map(({ o, link }) => row(o.id, `${o.impresa_nome || link.impresa_nome} · listino`, `${link.project_name || 'Listino'} · ${(o.prezzi || []).length} prezzi · ricevuto il ${when(o.submitted_at)}`, onOpenListino))}
+          {data.fornitori > 0 && row('forn', `${data.fornitori} ${data.fornitori === 1 ? 'proposta' : 'proposte'} dei fornitori`, 'Costi impresa proposti sulle voci del listino', onOpenFornitori)}
+        </div>
+        <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: 16 }}>
+          <button onClick={onClose} style={{ border: `1px solid ${C.paleGray}`, background: '#fff', borderRadius: 999, padding: '9px 18px', fontSize: 13, fontWeight: 600, cursor: 'pointer', fontFamily: FONT }}>Più tardi</button>
+        </div>
+      </div>
+    </div>,
+    document.body,
+  );
 }
 
 // Vista pubblica per l'impresa (link + PIN, nessun account): computo senza prezzi da compilare e inviare.
@@ -11810,6 +12278,8 @@ function OffertaImpresaView({ token }) {
 
   const sections = data?.snapshot?.sections || [];
   const allItems = sections.flatMap((s) => s.categorie.flatMap((c) => c.items));
+  // Listino da prezzare (non un computo): niente quantità né importi, solo il prezzo unitario per voce.
+  const isListino = data?.snapshot?.tipo === 'listino';
   // Voci già prezzate dallo studio (computo approvato): prezzo fisso, non modificabile dall'impresa.
   const lockedPrice = new Map(allItems.filter((it) => it.locked).map((it) => [String(it.id), Number(it.lockedPrice) || 0]));
   const toPrice = allItems.filter((it) => !lockedPrice.has(String(it.id)));
@@ -11826,7 +12296,7 @@ function OffertaImpresaView({ token }) {
     setSending(true);
     const { data: esito, error: err } = await cea.rpc('offerta_submit', {
       p_token: token, p_pin: pin.trim(), p_prezzi: payload, p_note: notaGenerale.trim(), p_referente: referente.trim(),
-      p_email: email.trim(), p_telefono: telefono.trim(), p_totale: Math.round(total * 100) / 100,
+      p_email: email.trim(), p_telefono: telefono.trim(), p_totale: isListino ? 0 : Math.round(total * 100) / 100,
     });
     setSending(false);
     if (err || (esito && esito.errore)) { alert('Invio non riuscito: ' + (err ? err.message : esito.errore)); return; }
@@ -11845,12 +12315,12 @@ function OffertaImpresaView({ token }) {
       <div style={{ minHeight: '100vh', background: '#F4EFE8', display: 'flex', alignItems: 'center', justifyContent: 'center', fontFamily: FONT, padding: 16 }}>
         <div style={{ background: '#fff', borderRadius: 20, boxShadow: '0 8px 24px rgba(33,26,22,0.08)', padding: 32, width: 380, maxWidth: '100%' }}>
           <img src="/quant-logo-full.png" alt="Quant" style={{ height: 54, marginBottom: 18 }} />
-          <h1 style={{ fontSize: 21, fontWeight: 500, color: '#2B2321', margin: '0 0 6px' }}>Computo da quotare</h1>
-          <p style={{ fontSize: 13, color: '#8B8178', margin: '0 0 22px', lineHeight: 1.5 }}>Inserisci il PIN che ti ha mandato lo studio per aprire il computo metrico e indicare i tuoi prezzi.</p>
+          <h1 style={{ fontSize: 21, fontWeight: 500, color: '#2B2321', margin: '0 0 6px' }}>Prezzi da indicare</h1>
+          <p style={{ fontSize: 13, color: '#8B8178', margin: '0 0 22px', lineHeight: 1.5 }}>Inserisci il PIN che ti ha mandato lo studio per aprire le voci e indicare i tuoi prezzi.</p>
           <label style={{ fontSize: 11, fontWeight: 600, color: '#4A403C' }}>PIN</label>
           <input value={pin} onChange={(e) => setPin(e.target.value)} onKeyDown={(e) => e.key === 'Enter' && unlock()} inputMode="numeric" placeholder="••••••" style={{ ...field, fontSize: 17, letterSpacing: '0.25em', margin: '5px 0 14px' }} />
           {error && <p style={{ fontSize: 12.5, color: '#862D2D', margin: '0 0 10px' }}>{error}</p>}
-          <button disabled={checking} onClick={unlock} style={{ width: '100%', background: '#862D2D', color: '#fff', border: 'none', borderRadius: 999, padding: '12px 0', fontSize: 14, fontWeight: 500, cursor: 'pointer', fontFamily: FONT }}>{checking ? 'Un attimo…' : 'Apri il computo'}</button>
+          <button disabled={checking} onClick={unlock} style={{ width: '100%', background: '#862D2D', color: '#fff', border: 'none', borderRadius: 999, padding: '12px 0', fontSize: 14, fontWeight: 500, cursor: 'pointer', fontFamily: FONT }}>{checking ? 'Un attimo…' : 'Apri'}</button>
         </div>
       </div>
     );
@@ -11862,12 +12332,19 @@ function OffertaImpresaView({ token }) {
         <div style={{ maxWidth: 1060, margin: '0 auto', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }}>
           <div>
             <div style={{ fontSize: 16, fontWeight: 500 }}>{data.projectName}</div>
-            <div style={{ fontSize: 12, color: '#C9BFB4' }}>{data.studioNome || 'Studio'} · richiesta di offerta per <b style={{ color: '#fff' }}>{data.impresaNome}</b></div>
+            <div style={{ fontSize: 12, color: '#C9BFB4' }}>{data.studioNome || 'Studio'} · {isListino ? 'listino da prezzare' : 'richiesta di offerta'} per <b style={{ color: '#fff' }}>{data.impresaNome}</b></div>
           </div>
+          {isListino ? (
+            <div style={{ textAlign: 'right' }}>
+              <div style={{ fontSize: 10.5, color: '#C9BFB4', textTransform: 'uppercase', letterSpacing: '0.06em' }}>Voci compilate</div>
+              <div style={{ fontSize: 20, fontWeight: 600 }}>{filled} / {toPrice.length}</div>
+            </div>
+          ) : (
           <div style={{ textAlign: 'right' }}>
             <div style={{ fontSize: 10.5, color: '#C9BFB4', textTransform: 'uppercase', letterSpacing: '0.06em' }}>Totale offerta IVA esclusa</div>
             <div style={{ fontSize: 20, fontWeight: 600 }}>{formatEuro(total)}</div>
           </div>
+          )}
         </div>
       </header>
 
@@ -11892,7 +12369,7 @@ function OffertaImpresaView({ token }) {
         )}
         <div style={{ background: '#fff', border: '1px solid #E3D9CC', borderRadius: 14, padding: '14px 16px', marginBottom: 16, fontSize: 13, color: '#4A403C', lineHeight: 1.55 }}>
           {lockedPrice.size > 0 && <div style={{ background: '#FAF6EF', border: '1px solid #E8DCC8', borderRadius: 10, padding: '9px 12px', marginBottom: 10 }}>🔒 <b>{lockedPrice.size} {lockedPrice.size === 1 ? 'voce ha' : 'voci hanno'} già un prezzo concordato</b> con lo studio (computo già approvato): {lockedPrice.size === 1 ? 'è indicata' : 'sono indicate'} con il lucchetto e non si {lockedPrice.size === 1 ? 'può' : 'possono'} modificare. Prezza solo le {toPrice.length} voci nuove.</div>}
-          Per ogni voce indica il tuo <b>prezzo unitario</b> (IVA esclusa): l'importo si calcola da solo. Puoi aggiungere una nota alla singola voce. Con <b>Scarica PDF</b> puoi scaricare in qualsiasi momento il computo con i prezzi inseriti finora. Quando hai finito clicca <b>Invia allo studio</b> in basso: riceverai anche il PDF dell'offerta inviata.
+          {isListino ? <>Per ogni voce indica il tuo <b>prezzo unitario</b> (IVA esclusa) per l'unità di misura indicata. Puoi lasciare vuote le voci che non fai e aggiungere una nota alla singola voce.</> : <>Per ogni voce indica il tuo <b>prezzo unitario</b> (IVA esclusa): l'importo si calcola da solo. Puoi aggiungere una nota alla singola voce.</>} Con <b>Scarica PDF</b> puoi scaricare in qualsiasi momento {isListino ? 'le voci' : 'il computo'} con i prezzi inseriti finora. Quando hai finito clicca <b>Invia allo studio</b> in basso: riceverai anche il PDF dell'offerta inviata.
           {data.snapshot?.ubicazione && <div style={{ marginTop: 6, color: '#8B8178' }}>Ubicazione: {data.snapshot.ubicazione}</div>}
         </div>
         {(data.snapshot?.noteInizio || '').trim() && (
@@ -11903,7 +12380,7 @@ function OffertaImpresaView({ token }) {
           <section key={si} style={{ background: '#fff', border: '1px solid #E3D9CC', borderRadius: 16, marginBottom: 16, overflow: 'hidden' }}>
             <div style={{ background: '#2B2321', color: '#fff', padding: '11px 16px', display: 'flex', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap' }}>
               <span style={{ fontSize: 13, letterSpacing: '0.06em', textTransform: 'uppercase' }}>{s.name}</span>
-              <span style={{ fontSize: 13, fontWeight: 600, whiteSpace: 'nowrap' }}>{formatEuro(sectionTotal(s))}</span>
+              {!isListino && <span style={{ fontSize: 13, fontWeight: 600, whiteSpace: 'nowrap' }}>{formatEuro(sectionTotal(s))}</span>}
             </div>
             {s.categorie.map((c, ci) => (
               <div key={ci}>
@@ -11925,8 +12402,8 @@ function OffertaImpresaView({ token }) {
                         )}
                       </div>
                       <div style={{ width: 96, textAlign: 'right' }}>
-                        <div style={{ fontSize: 10, color: '#8B8178', textTransform: 'uppercase', letterSpacing: '0.05em' }}>Quantità</div>
-                        <div style={{ fontSize: 13.5, fontVariantNumeric: 'tabular-nums', whiteSpace: 'nowrap' }}>{it.qty} {it.unit}</div>
+                        <div style={{ fontSize: 10, color: '#8B8178', textTransform: 'uppercase', letterSpacing: '0.05em' }}>{isListino ? 'Unità' : 'Quantità'}</div>
+                        <div style={{ fontSize: 13.5, fontVariantNumeric: 'tabular-nums', whiteSpace: 'nowrap' }}>{isListino ? (it.unit || '—') : `${it.qty} ${it.unit}`}</div>
                       </div>
                       <div style={{ width: 130 }}>
                         <div style={{ fontSize: 10, color: '#8B8178', textTransform: 'uppercase', letterSpacing: '0.05em', marginBottom: 3 }}>{isLocked ? '🔒 Concordato €' : 'Prezzo unitario €'}</div>
@@ -11934,10 +12411,10 @@ function OffertaImpresaView({ token }) {
                           <div title="Prezzo già concordato con lo studio: non si può modificare" style={{ ...field, textAlign: 'right', fontVariantNumeric: 'tabular-nums', background: '#F1ECE5', color: '#4A403C', cursor: 'not-allowed' }}>{itNum(p, 2)}</div>
                         ) : <input value={prices[it.id] ?? ''} onChange={(e) => setPrices((pr) => ({ ...pr, [it.id]: e.target.value }))} inputMode="decimal" placeholder="0,00" style={{ ...field, textAlign: 'right', fontVariantNumeric: 'tabular-nums', background: p === null ? '#FFFBEA' : '#fff' }} />}
                       </div>
-                      <div style={{ width: 120, textAlign: 'right' }}>
+                      {!isListino && <div style={{ width: 120, textAlign: 'right' }}>
                         <div style={{ fontSize: 10, color: '#8B8178', textTransform: 'uppercase', letterSpacing: '0.05em' }}>Importo</div>
                         <div style={{ fontSize: 14, fontWeight: 600, color: '#862D2D', fontVariantNumeric: 'tabular-nums', whiteSpace: 'nowrap', marginTop: 8 }}>{importo !== null ? formatEuro(importo) : '—'}</div>
-                      </div>
+                      </div>}
                     </div>
                   );
                 })}
@@ -11966,7 +12443,7 @@ function OffertaImpresaView({ token }) {
 
       <div style={{ position: 'fixed', left: 0, right: 0, bottom: 0, background: '#fff', borderTop: '1px solid #E3D9CC', padding: '12px 16px', zIndex: 20 }}>
         <div style={{ maxWidth: 1060, margin: '0 auto', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 14, flexWrap: 'wrap' }}>
-          <div style={{ fontSize: 12.5, color: '#8B8178' }}>{filled} di {toPrice.length} voci {lockedPrice.size ? 'da prezzare ' : ''}compilate{lockedPrice.size ? ` · ${lockedPrice.size} già concordate` : ''} · <b style={{ color: '#2B2321' }}>Totale {formatEuro(total)}</b> IVA esclusa</div>
+          <div style={{ fontSize: 12.5, color: '#8B8178' }}>{filled} di {toPrice.length} voci {lockedPrice.size ? 'da prezzare ' : ''}compilate{lockedPrice.size ? ` · ${lockedPrice.size} già concordate` : ''}{!isListino && <> · <b style={{ color: '#2B2321' }}>Totale {formatEuro(total)}</b> IVA esclusa</>}</div>
           <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
           <button disabled={pdfBusy} onClick={() => downloadPdf('bozza')} title="Scarica il PDF con i prezzi inseriti finora (anche se non hai finito)" style={{ background: '#fff', color: '#2B2321', border: '1px solid #E3D9CC', borderRadius: 999, padding: '12px 20px', fontSize: 14, fontWeight: 500, cursor: pdfBusy ? 'default' : 'pointer', fontFamily: FONT }}>
             {pdfBusy ? 'Creo il PDF…' : 'Scarica PDF'}
@@ -12174,6 +12651,14 @@ export default function GestionaleEdilePreview() {
   const [priceNotice, setPriceNotice] = useState(null); // avviso temporaneo dopo l'aggiornamento prezzi nei computi
   const [selectedProjectId, setSelectedProjectId] = useState(null);
   const [openRevisionId, setOpenRevisionId] = useState(null);
+  // Prezzi ricevuti (computi e listini prezzati dalle imprese, proposte dei fornitori) ancora da approvare o
+  // rifiutare: avviso all'apertura del programma, finché ce ne sono, e campanella in alto per riaprirlo.
+  const [prezziInbox, setPrezziInbox] = useState(null);
+  const [showPrezziInbox, setShowPrezziInbox] = useState(false);
+  const prezziInboxShown = useRef(false);
+  const [openOfferteReq, setOpenOfferteReq] = useState(null); // { projectId, n }
+  const [openListinoImpreseReq, setOpenListinoImpreseReq] = useState(0);
+  const [openFornitoriReq, setOpenFornitoriReq] = useState(0);
   const [listini, setListini] = useState([{ id: 1, name: 'Listino standard 2026', macros: INITIAL_MACROS }]);
   const [activeListinoId, setActiveListinoId] = useState(1);
   const [fornitoriCatalog, setFornitoriCatalog] = useState(INITIAL_FORNITORI);
@@ -12348,6 +12833,25 @@ export default function GestionaleEdilePreview() {
   };
 
   const openProject = (id) => { setSelectedProjectId(id); setOpenRevisionId(null); setPage('progetto-dettaglio'); };
+  const refreshPrezziInbox = React.useCallback(async (showIfAny) => {
+    try {
+      const d = await loadPrezziDaValutare();
+      setPrezziInbox(d);
+      if (showIfAny && prezziDaValutareCount(d) > 0) setShowPrezziInbox(true);
+    } catch (e) { /* senza rete: riprova al prossimo cambio pagina */ }
+  }, []);
+  React.useEffect(() => {
+    if (!dataLoaded || needsImport || !profile || profile.status !== 'Attivo') return;
+    const first = !prezziInboxShown.current;
+    prezziInboxShown.current = true;
+    refreshPrezziInbox(first);
+  }, [dataLoaded, needsImport, profile?.status, page, refreshPrezziInbox]);
+  // Le richieste di apertura (dall'avviso) valgono una volta sola: lasciando la pagina si azzerano, così
+  // tornandoci la finestra non si riapre da sola.
+  React.useEffect(() => {
+    if (page !== 'progetto-dettaglio') setOpenOfferteReq(null);
+    if (page !== 'listino') { setOpenListinoImpreseReq(0); setOpenFornitoriReq(0); }
+  }, [page]);
   const openRevisionInProject = (projectId, revisionId) => { setSelectedProjectId(projectId); setOpenRevisionId(revisionId); setPage('progetto-dettaglio'); };
   const selectedProject = projects.find((p) => p.id === selectedProjectId);
   const [rilievoProjectId, setRilievoProjectId] = useState(null); // progetto preselezionato quando si entra nel Rilievo planimetrico da una scheda progetto
@@ -12566,6 +13070,21 @@ export default function GestionaleEdilePreview() {
           🔒 {lockNotice}
         </div>
       )}
+      {showPrezziInbox && prezziInbox && prezziDaValutareCount(prezziInbox) > 0 && (
+        <PrezziDaValutareModal
+          data={prezziInbox}
+          projects={projects}
+          onClose={() => setShowPrezziInbox(false)}
+          onOpenComputo={(p, link) => {
+            setShowPrezziInbox(false);
+            if (!p) { alert(`Il progetto «${link.project_name || ''}» non è più nell'elenco: apri l'offerta dalla scheda del progetto.`); return; }
+            openProject(p.id);
+            setOpenOfferteReq({ projectId: p.id, n: Date.now() });
+          }}
+          onOpenListino={() => { setShowPrezziInbox(false); setPage('listino'); setOpenListinoImpreseReq(Date.now()); }}
+          onOpenFornitori={() => { setShowPrezziInbox(false); setPage('listino'); setOpenFornitoriReq(Date.now()); }}
+        />
+      )}
       {priceNotice && (
         <div role="status" onClick={() => setPriceNotice(null)} style={{ position: 'fixed', right: 24, bottom: 24, zIndex: 300, maxWidth: 380, background: '#2B2321', color: '#fff', borderRadius: 12, padding: '12px 16px', fontSize: 13, fontWeight: 300, lineHeight: 1.45, boxShadow: '0 10px 30px rgba(0,0,0,.18)', cursor: 'pointer' }}>
           {priceNotice}
@@ -12683,6 +13202,15 @@ export default function GestionaleEdilePreview() {
                 style={{ border: 'none', outline: 'none', background: 'transparent', fontFamily: FONT, fontSize: 13, fontWeight: 300, color: '#5E5550', width: 'clamp(160px, 22vw, 250px)', padding: 0 }}
               />
             </div>
+            {prezziDaValutareCount(prezziInbox) > 0 && (
+              <button
+                onClick={() => setShowPrezziInbox(true)}
+                title="Prezzi ricevuti da approvare o rifiutare"
+                style={{ border: '1px solid #F0CFCB', background: '#FBEDEB', color: '#8C2A21', fontFamily: FONT, fontSize: 13, fontWeight: 600, padding: '10px 16px', borderRadius: 999, cursor: 'pointer', whiteSpace: 'nowrap' }}
+              >
+                🔔 {prezziDaValutareCount(prezziInbox)} da valutare
+              </button>
+            )}
             <button
               onClick={() => setPage('progetti')}
               style={{ border: 0, background: '#1E1A18', color: '#F7F3EC', fontFamily: FONT, fontSize: 13, fontWeight: 400, padding: '11px 22px', borderRadius: 999, cursor: 'pointer' }}
@@ -12699,7 +13227,7 @@ export default function GestionaleEdilePreview() {
             quindi lo sticky funziona di nuovo; le singole tabelle larghe restano scorrevili con la classe .table-scroll. */}
         <main className="app-main" style={{ padding: '22px 32px 48px', flex: 1, overflowX: 'clip', minWidth: 0, width: '100%', background: '#FAF9F6' }}>
           {page === 'dashboard' && <Dashboard onNavigate={setPage} onOpenProject={openProject} projects={projects} listini={listini} activeListinoId={activeListinoId} fornitoriCatalog={fornitoriCatalog} profile={profile} studioSettings={studioSettings} />}
-          {page === 'listino' && <ListinoPage listini={listini} setListini={updateListini} activeId={activeListinoId} setActiveId={setActiveListinoId} projects={projects} setProjects={setProjects} />}
+          {page === 'listino' && <ListinoPage listini={listini} setListini={updateListini} activeId={activeListinoId} setActiveId={setActiveListinoId} projects={projects} setProjects={setProjects} openImpreseReq={openListinoImpreseReq} openFornitoriReq={openFornitoriReq} />}
           {page === 'progetti' && <ProgettiPage projects={projects} setProjects={setProjects} onOpenProject={openProject} />}
           {page === 'progetto-dettaglio' && selectedProject && (
             <ProjectDetailPage
@@ -12714,6 +13242,7 @@ export default function GestionaleEdilePreview() {
               onOpenRilievo={() => { setRilievoProjectId(selectedProject.id); setPage('rilievo'); }}
               profile={profile}
               studioSettings={studioSettings}
+              openOfferteReq={openOfferteReq && String(openOfferteReq.projectId) === String(selectedProject.id) ? openOfferteReq.n : null}
             />
           )}
           {page === 'computi' && <ComputiPage projects={projects} setProjects={setProjects} onOpenProject={openProject} onOpenRevision={openRevisionInProject} requestPdf={requestPdf} />}
