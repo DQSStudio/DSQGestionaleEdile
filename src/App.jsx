@@ -1019,7 +1019,7 @@ function ListinoPage({ listini, setListini, activeId, setActiveId, projects, set
   React.useEffect(() => { if (openFornitoriReq) setShowFornitoreSharing(true); }, [openFornitoriReq]);
   React.useEffect(() => {
     let cancelled = false;
-    loadPrezziDaValutare().then((d) => { if (!cancelled) setPendingImprese(d.listini.length); }).catch(() => {});
+    loadPrezziDaValutare().then((d) => { if (!cancelled) setPendingImprese(filterPrezziInbox(d, projects, listini).listini.length); }).catch(() => {});
     return () => { cancelled = true; };
   }, [showImprese]);
   const [pendingCount, setPendingCount] = useState(0);
@@ -12398,6 +12398,18 @@ async function loadPrezziDaValutare() {
     fornitori: forn?.count || 0,
   };
 }
+// Solo prezzi che si possono ancora valutare: offerte di progetti che esistono ancora e listini non eliminati
+// (un'offerta rimasta "in attesa" su un progetto cancellato non deve più far comparire l'avviso).
+function filterPrezziInbox(d, projects, listini) {
+  if (!d) return d;
+  const projIds = new Set((projects || []).map((p) => String(p.id)));
+  const listIds = new Set((listini || []).map((l) => Number(l.id)));
+  return {
+    ...d,
+    computi: d.computi.filter((x) => projIds.has(String(x.link.project_id))),
+    listini: d.listini.filter((x) => listIds.has(listinoLinkId(x.link))),
+  };
+}
 const prezziDaValutareCount = (d) => (d ? d.computi.length + d.listini.length + (d.fornitori ? 1 : 0) : 0);
 
 function PrezziDaValutareModal({ data, projects, onClose, onOpenComputo, onOpenListino, onOpenFornitori }) {
@@ -13054,13 +13066,20 @@ export default function GestionaleEdilePreview() {
   };
 
   const openProject = (id) => { setSelectedProjectId(id); setOpenRevisionId(null); setPage('progetto-dettaglio'); };
+  const wantInboxShow = useRef(false);
   const refreshPrezziInbox = React.useCallback(async (showIfAny) => {
     try {
       const d = await loadPrezziDaValutare();
+      if (showIfAny) wantInboxShow.current = true;
       setPrezziInbox(d);
-      if (showIfAny && prezziDaValutareCount(d) > 0) setShowPrezziInbox(true);
     } catch (e) { /* senza rete: riprova al prossimo cambio pagina */ }
   }, []);
+  const prezziInboxF = React.useMemo(() => filterPrezziInbox(prezziInbox, projects, listini), [prezziInbox, projects, listini]);
+  React.useEffect(() => {
+    if (!wantInboxShow.current || !prezziInboxF) return;
+    wantInboxShow.current = false;
+    if (prezziDaValutareCount(prezziInboxF) > 0) setShowPrezziInbox(true);
+  }, [prezziInboxF]);
   React.useEffect(() => {
     if (!dataLoaded || needsImport || !profile || profile.status !== 'Attivo') return;
     const first = !prezziInboxShown.current;
@@ -13294,9 +13313,9 @@ export default function GestionaleEdilePreview() {
           🔒 {lockNotice}
         </div>
       )}
-      {showPrezziInbox && prezziInbox && prezziDaValutareCount(prezziInbox) > 0 && (
+      {showPrezziInbox && prezziInboxF && prezziDaValutareCount(prezziInboxF) > 0 && (
         <PrezziDaValutareModal
-          data={prezziInbox}
+          data={prezziInboxF}
           projects={projects}
           onClose={() => setShowPrezziInbox(false)}
           onOpenComputo={(p, link) => {
@@ -13426,13 +13445,13 @@ export default function GestionaleEdilePreview() {
                 style={{ border: 'none', outline: 'none', background: 'transparent', fontFamily: FONT, fontSize: 13, fontWeight: 300, color: '#5E5550', width: 'clamp(160px, 22vw, 250px)', padding: 0 }}
               />
             </div>
-            {prezziDaValutareCount(prezziInbox) > 0 && (
+            {prezziDaValutareCount(prezziInboxF) > 0 && (
               <button
                 onClick={() => setShowPrezziInbox(true)}
                 title="Prezzi ricevuti da approvare o rifiutare"
                 style={{ border: '1px solid #F0CFCB', background: '#FBEDEB', color: '#8C2A21', fontFamily: FONT, fontSize: 13, fontWeight: 600, padding: '10px 16px', borderRadius: 999, cursor: 'pointer', whiteSpace: 'nowrap' }}
               >
-                🔔 {prezziDaValutareCount(prezziInbox)} da valutare
+                🔔 {prezziDaValutareCount(prezziInboxF)} da valutare
               </button>
             )}
             <button
