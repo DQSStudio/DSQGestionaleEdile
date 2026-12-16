@@ -7484,6 +7484,31 @@ function RilievoPage({ projects, setProjects, listini, initialProjectId, orgId, 
   // collegata a una voce già presente) oppure la voce di listino. Le misure senza voce finiscono in
   // "Da classificare". L'ordine dei gruppi segue quello del computo, poi quello del listino.
   const [collapsedGroups, setCollapsedGroups] = useState({});
+  // Stato di invio di ogni misura rispetto al computo attivo (l'ultima revisione): una misura è "nel computo"
+  // se c'è una riga di misurazione con il suo riferimento (rilievoRef). Se il valore della riga è diverso da
+  // quello attuale della forma (forma modificata dopo l'invio) è "da aggiornare". I punti entrano nel computo
+  // nel momento stesso in cui si creano, quindi contano sempre come inviati.
+  const rilievoSent = React.useMemo(() => {
+    const revs = project.revisions || [];
+    const last = revs[revs.length - 1];
+    const inLast = new Map();
+    const elsewhere = new Map();
+    revs.forEach((rev) => (rev.items || []).forEach((it) => (it.misurazioni || []).forEach((g) => (g.rows || []).forEach((r) => {
+      if (r.rilievoRef == null) return;
+      const k = String(r.rilievoRef);
+      if (rev === last) inLast.set(k, parseEuro(r.valore));
+      else if (!elsewhere.has(k)) elsewhere.set(k, rev.customName || rev.label);
+    }))));
+    return { inLast, elsewhere, lastName: last ? (last.customName || last.label) : '' };
+  }, [project.revisions]);
+  const shapeSendStatus = (sh) => {
+    if (!sh.code && sh.computoItemId == null) return 'nolink';
+    const k = String(sh.id);
+    if (rilievoSent.inLast.has(k)) return Math.abs(rilievoSent.inLast.get(k) - Math.round((sh.value || 0) * 100) / 100) < 0.006 ? 'ok' : 'changed';
+    return 'no';
+  };
+  const [onlyToSend, setOnlyToSend] = useState(false);
+
   const groupRilievoMeasures = (pl) => {
     const catalog = flattenListino(activeListino);
     const latestRev = (project.revisions || [])[project.revisions.length - 1];
@@ -8543,18 +8568,34 @@ function RilievoPage({ projects, setProjects, listini, initialProjectId, orgId, 
                   return Object.entries(byUnit).map(([u, v]) => (u === 'punti' ? `${v} punt${v === 1 ? 'o' : 'i'}` : `${fmtN(v)} ${u}`)).join(' · ');
                 };
                 const allOpen = groups.every((g) => !collapsedGroups[`${pl.id}|${g.key}`]);
+                const toSend = (pl.shapes || []).filter((sh) => ['no', 'changed'].includes(shapeSendStatus(sh)));
+                const nNoLink = (pl.shapes || []).filter((sh) => shapeSendStatus(sh) === 'nolink').length;
+                const rowVisible = (r) => !onlyToSend || (r.kind === 'shape' && shapeSendStatus(r.s) !== 'ok');
                 return (
                 <div style={{ padding: '10px 12px', borderTop: `1px solid ${C.paleGray}` }}>
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, flexWrap: 'wrap', marginBottom: 8 }}>
                     <span style={{ fontSize: 13, fontWeight: 600, color: C.black }}>Misure rilevate su questa planimetria</span>
                     <span style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                      {toSend.length > 0 && (
+                        <button onClick={() => setComputoTarget({ entries: toSend.map(shapeEntry).filter((e) => e.voce || e.computoItemId != null), bulk: true })} style={{ ...rowBtnStyle, background: '#B7791F', color: C.white, border: 'none', fontSize: 12, padding: '7px 12px' }} title="Porta nel computo solo le misure non ancora inviate o cambiate dopo l'invio">Invia solo le {toSend.length} da inviare…</button>
+                      )}
                       <button onClick={() => sendPlanimetriaToComputo(pl)} style={{ ...rowBtnStyle, background: C.maroon, color: C.white, border: 'none', fontSize: 12, padding: '7px 12px' }} title="Porta tutte le misure collegate di questa planimetria nei computi che scegli">Porta tutte le misure nel computo…</button>
                       <button onClick={() => setCollapsedGroups((c) => { const n = { ...c }; groups.forEach((g) => { n[`${pl.id}|${g.key}`] = allOpen; }); return n; })} style={rowBtnStyle}>{allOpen ? '▸ Chiudi tutto' : '▾ Apri tutto'}</button>
                     </span>
                   </div>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap', margin: '0 0 8px', fontSize: 12.5 }}>
+                    {toSend.length > 0
+                      ? <span style={{ background: '#FDF3E2', color: '#8A5A12', border: '1px solid #EBD3A8', borderRadius: 999, padding: '3px 10px', fontWeight: 600 }}>● {toSend.length} {toSend.length === 1 ? 'misura non ancora nel computo' : 'misure non ancora nel computo'}{rilievoSent.lastName ? ` «${rilievoSent.lastName}»` : ''}</span>
+                      : (pl.shapes || []).length > 0 && <span style={{ background: '#E8F3EC', color: '#2F7A4E', borderRadius: 999, padding: '3px 10px', fontWeight: 600 }}>✓ Tutte le misure collegate sono nel computo{rilievoSent.lastName ? ` «${rilievoSent.lastName}»` : ''}</span>}
+                    {nNoLink > 0 && <span style={{ color: C.gray }}>{nNoLink} senza voce collegata</span>}
+                    <label style={{ display: 'flex', alignItems: 'center', gap: 6, cursor: 'pointer', marginLeft: 'auto', color: C.darkGray }}>
+                      <input type="checkbox" checked={onlyToSend} onChange={(e) => setOnlyToSend(e.target.checked)} /> Mostra solo quelle da inviare
+                    </label>
+                  </div>
                   {groups.map((g, gi) => {
                     const isClosed = !!collapsedGroups[`${pl.id}|${g.key}`];
                     const newMacro = gi === 0 || groups[gi - 1].macro !== g.macro;
+                    if (onlyToSend && !g.rows.some(rowVisible)) return null;
                     return (
                     <div key={g.key} style={{ marginBottom: 6 }}>
                       {newMacro && (
@@ -8571,7 +8612,7 @@ function RilievoPage({ projects, setProjects, listini, initialProjectId, orgId, 
                         </span>
                         <span style={{ fontSize: 12.5, color: '#4A403C' }}>{g.rows.length} misur{g.rows.length === 1 ? 'a' : 'e'} · <b>{totLabel(g.rows)}</b></span>
                       </div>
-                      {!isClosed && g.rows.map((r) => r.kind === 'marker' ? (
+                      {!isClosed && g.rows.filter(rowVisible).map((r) => r.kind === 'marker' ? (
                     <div key={'m' + r.m.id} id={`ril-row-${pl.id}-marker-${r.m.id}`} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap', padding: '6px 6px 6px 18px', borderBottom: `1px solid ${C.paleGray}`, ...(isSel(pl.id, 'marker', r.m.id) ? { background: '#FFF4C7', boxShadow: `inset 4px 0 0 ${C.maroon}`, borderRadius: 6 } : {}) }}>
                       <div onClick={() => selectMeasure(pl, 'marker', r.m.id, { showOnPlan: true })} title="Mostra sulla planimetria" style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0, cursor: 'pointer' }}>
                         <span style={{ width: 18, height: 18, borderRadius: 999, background: C.maroon, color: C.white, fontSize: 9, fontWeight: 700, display: 'inline-flex', alignItems: 'center', justifyContent: 'center', flexShrink: 0 }}>{pl.markers.indexOf(r.m) + 1}</span>
@@ -8583,13 +8624,17 @@ function RilievoPage({ projects, setProjects, listini, initialProjectId, orgId, 
                       </div>
                       {r.m.note && <div style={{ flexBasis: '100%', fontSize: 11.5, color: '#6F655F', fontStyle: 'italic', padding: '0 0 2px 26px', whiteSpace: 'pre-wrap' }}>📝 {r.m.note}</div>}
                     </div>
-                  ) : (() => { const s = r.s; return (
-                    <div key={s.id} id={`ril-row-${pl.id}-shape-${s.id}`} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap', padding: '6px 6px 6px 18px', borderBottom: `1px solid ${C.paleGray}`, ...(isSel(pl.id, 'shape', s.id) ? { background: '#FFF4C7', boxShadow: `inset 4px 0 0 ${C.maroon}`, borderRadius: 6 } : {}) }}>
+                  ) : (() => { const s = r.s; const st = shapeSendStatus(s); const pending = st === 'no' || st === 'changed'; return (
+                    <div key={s.id} id={`ril-row-${pl.id}-shape-${s.id}`} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap', padding: '6px 6px 6px 18px', borderBottom: `1px solid ${C.paleGray}`, ...(isSel(pl.id, 'shape', s.id) ? { background: '#FFF4C7', boxShadow: `inset 4px 0 0 ${C.maroon}`, borderRadius: 6 } : pending ? { background: '#FDF6EA', boxShadow: 'inset 4px 0 0 #D99A2B', borderRadius: 6 } : {}) }}>
                       <div onClick={(e) => { if (e.target.tagName !== 'INPUT') selectMeasure(pl, 'shape', s.id, { showOnPlan: true }); }} title="Mostra sulla planimetria" style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0, cursor: 'pointer' }}>
                         <input type="color" value={/^#[0-9a-f]{6}$/i.test(s.color || '') ? s.color : '#D62828'} onChange={(e) => setShapeColor(pl.id, s.id, e.target.value)} title="Cambia il colore di questa misura" style={{ width: 22, height: 20, padding: 0, border: 'none', background: 'transparent', cursor: 'pointer', flexShrink: 0 }} />
                         <span style={{ fontSize: 12, color: C.black, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', fontWeight: isSel(pl.id, 'shape', s.id) ? 700 : 400 }}>
                           {r.itemLabel || s.desc}{!r.itemLabel && s.code ? ` (${s.code})` : ''} — <strong>{s.value.toLocaleString('it-IT', { maximumFractionDigits: 2 })} {s.unit}</strong>{shapeHeightLabel(s)}
                         </span>
+                        {st === 'no' && <span title={rilievoSent.elsewhere.has(String(s.id)) ? `Inviata solo in «${rilievoSent.elsewhere.get(String(s.id))}», non nell'ultima revisione` : 'Non ancora portata nel computo'} style={{ flexShrink: 0, fontSize: 11, fontWeight: 700, color: '#8A5A12', background: '#FBE7C2', borderRadius: 999, padding: '2px 8px', whiteSpace: 'nowrap' }}>Da inviare</span>}
+                        {st === 'changed' && <span title={`Nel computo c'è ${rilievoSent.inLast.get(String(s.id)).toLocaleString('it-IT', { maximumFractionDigits: 2 })} ${s.unit}: la misura è cambiata dopo l'invio`} style={{ flexShrink: 0, fontSize: 11, fontWeight: 700, color: '#8A5A12', background: '#FBE7C2', borderRadius: 999, padding: '2px 8px', whiteSpace: 'nowrap' }}>Cambiata: da aggiornare</span>}
+                        {st === 'ok' && <span title="Già nel computo con questo valore" style={{ flexShrink: 0, fontSize: 11, color: '#2F7A4E', whiteSpace: 'nowrap' }}>✓ nel computo</span>}
+                        {st === 'nolink' && <span title="Collegala a una voce con ✏️ Voce per poterla inviare" style={{ flexShrink: 0, fontSize: 11, color: C.gray, whiteSpace: 'nowrap' }}>senza voce</span>}
                       </div>
                       <div style={{ display: 'flex', gap: 6, flexShrink: 0 }}>
                         <button onClick={() => { setSelMeasure({ plId: pl.id, kind: 'shape', id: s.id }); setNoteEdit({ plId: pl.id, kind: 'shape', id: s.id, text: s.note || '' }); }} title="Aggiungi o modifica una nota su questa misura" style={rowBtnStyle}>📝 Nota</button>
