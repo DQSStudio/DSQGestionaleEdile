@@ -7529,9 +7529,6 @@ function RilievoPage({ projects, setProjects, listini, initialProjectId, orgId, 
   // Più misure sovrapposte nel punto cliccato: elenco da cui scegliere quella che interessa.
   const [hitPicker, setHitPicker] = useState(null); // { plId, x, y (px nel riquadro), xPct, yPct, hits: [{kind, id}] }
   const isSel = (plId, kind, id) => !!selMeasure && selMeasure.plId === plId && selMeasure.kind === kind && String(selMeasure.id) === String(id);
-  // Trascinamento col tasto sinistro per spostare la vista (quando si è ingranditi), in qualunque modalità:
-  // se il mouse si muove di più di pochi pixel è uno spostamento, altrimenti resta un normale clic.
-  const panPendingRef = useRef(null);
   const panMovedRef = useRef(false);
   useEffect(() => {
     const onKey = (e) => { if (e.key === 'Escape') { setSelMeasure(null); setHitPicker(null); } };
@@ -7700,28 +7697,16 @@ function RilievoPage({ projects, setProjects, listini, initialProjectId, orgId, 
     window.addEventListener('mouseup', onUp);
     return () => { window.removeEventListener('mousemove', onMove); window.removeEventListener('mouseup', onUp); };
   }, [panDragState]);
-  useEffect(() => {
-    const onMove = (e) => {
-      const pend = panPendingRef.current;
-      if (!pend) return;
-      if (Math.abs(e.clientX - pend.x) + Math.abs(e.clientY - pend.y) < 5) return;
-      panPendingRef.current = null;
-      panMovedRef.current = true;
-      setMagnifier(null);
-      setPanDragState({ plId: pend.plId, startX: pend.x, startY: pend.y, startTx: pend.tx, startTy: pend.ty });
-    };
-    const onUp = () => { panPendingRef.current = null; };
-    window.addEventListener('mousemove', onMove);
-    window.addEventListener('mouseup', onUp);
-    return () => { window.removeEventListener('mousemove', onMove); window.removeEventListener('mouseup', onUp); };
-  }, []);
+  // Spostamento della vista con il tasto CENTRALE (rotellina) premuto, in qualunque modalità: il tasto sinistro
+  // resta per i clic (punti, vertici, selezione). preventDefault evita lo scorrimento automatico del browser.
   const armPan = (e, plId) => {
-    if (e.button !== 0) return;
-    const view = getView(plId);
     panMovedRef.current = false;
+    if (e.button !== 1) return;
+    e.preventDefault();
+    const view = getView(plId);
     if (view.scale <= 1) return; // a vista intera non c'è nulla da spostare
-    e.preventDefault(); // niente selezione del testo mentre si trascina
-    panPendingRef.current = { plId, x: e.clientX, y: e.clientY, tx: view.tx, ty: view.ty };
+    setMagnifier(null);
+    setPanDragState({ plId, startX: e.clientX, startY: e.clientY, startTx: view.tx, startTy: view.ty });
   };
 
   // Misure sotto il punto cliccato: punti e lunghezze entro pochi pixel, aree che contengono il punto
@@ -8090,7 +8075,7 @@ function RilievoPage({ projects, setProjects, listini, initialProjectId, orgId, 
         <span style={{ fontSize: 11, fontWeight: 500, padding: '3px 10px', borderRadius: 999, background: C.accentSoft, color: C.maroon }}>Dati aggiornati</span>
       </div>
       <p style={{ fontSize: 13, fontWeight: 300, color: '#8B8178', margin: '0 0 18px', maxWidth: 680 }}>
-        Scegli il progetto, carica la planimetria, calibra la scala cliccando due punti di cui conosci la distanza reale, poi disegna aree, lunghezze e volumi direttamente sopra il disegno: ogni misura collegata a una voce di listino finisce con un click nel computo, senza scriverla a mano. Usa i controlli in alto a destra sopra l'immagine (－ ＋) per ingrandire; da ingrandita la sposti trascinandola con il tasto sinistro. Clicca una misura per evidenziarla, anche nell'elenco sotto (Esc toglie la selezione).
+        Scegli il progetto, carica la planimetria, calibra la scala cliccando due punti di cui conosci la distanza reale, poi disegna aree, lunghezze e volumi direttamente sopra il disegno: ogni misura collegata a una voce di listino finisce con un click nel computo, senza scriverla a mano. Usa i controlli in alto a destra sopra l'immagine (－ ＋) per ingrandire; da ingrandita la sposti trascinandola con il tasto centrale (rotellina) premuto, oppure con 🖐. Clicca una misura per evidenziarla, anche nell'elenco sotto (Esc toglie la selezione).
       </p>
 
       <div style={{ background: C.white, border: `1px solid ${C.paleGray}`, borderRadius: 14, padding: '18px 22px', marginBottom: 16, display: 'flex', alignItems: 'center', gap: 14, flexWrap: 'wrap' }}>
@@ -8202,7 +8187,8 @@ function RilievoPage({ projects, setProjects, listini, initialProjectId, orgId, 
 
               <div
                 ref={(el) => { viewportElsRef.current[pl.id] = el; }}
-                onMouseDown={(e) => { if (mode === 'sposta') startPan(e, pl.id); else armPan(e, pl.id); }}
+                onMouseDown={(e) => { if (e.button === 1) armPan(e, pl.id); else if (mode === 'sposta') startPan(e, pl.id); }}
+                onAuxClick={(e) => { if (e.button === 1) e.preventDefault(); }}
                 onClick={(e) => {
                   if (panMovedRef.current) { panMovedRef.current = false; return; } // era uno spostamento della vista
                   setShapePreview(null);
@@ -8259,7 +8245,7 @@ function RilievoPage({ projects, setProjects, listini, initialProjectId, orgId, 
                   <button onClick={() => resetView(pl.id)} disabled={view.scale <= 1} title="Torna alla visualizzazione intera" style={{ fontSize: 12, fontWeight: 600, padding: '5px 8px', borderRadius: 999, cursor: 'pointer', border: 'none', background: 'transparent', color: C.black, visibility: view.scale > 1 ? 'visible' : 'hidden' }}>⤢</button>
                   <button
                     onClick={() => setPlanMode(pl.id, mode === 'sposta' ? 'punto' : 'sposta')}
-                    title="Sposta la vista (pan), utile quando sei ingrandito. Si può anche trascinare la planimetria tenendo premuto il tasto sinistro."
+                    title="Sposta la vista (pan), utile quando sei ingrandito. Si può anche trascinare la planimetria tenendo premuto il tasto centrale (rotellina) del mouse."
                     style={{
                       fontSize: 13, padding: '5px 8px', borderRadius: 999, cursor: 'pointer', border: 'none',
                       background: mode === 'sposta' ? C.maroon : 'transparent', color: mode === 'sposta' ? C.white : C.black,
