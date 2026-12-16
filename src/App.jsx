@@ -4601,7 +4601,7 @@ function DashOrdiniDaFare({ projects, defBuf, onOpenProject }) {
   );
 }
 
-function ProjectDetailPage({ project, onBack, onUpdateProject, listini, onUpdateListini, fornitoriCatalog, initialRevisionId, requestPdf, onOpenRilievo, profile, studioSettings, openOfferteReq }) {
+function ProjectDetailPage({ project, onBack, onUpdateProject, listini, onUpdateListini, fornitoriCatalog, initialRevisionId, requestPdf, onOpenRilievo, profile, studioSettings, openOfferteReq, embedded = false }) {
   const revisions = project.revisions;
   // Identità di chi sta leggendo/modificando ora, per i segnalibri personali nel computo: una persona per
   // voce (email se disponibile, altrimenti il nome) così lo stesso nome digitato due volte non si confonde
@@ -4614,7 +4614,8 @@ function ProjectDetailPage({ project, onBack, onUpdateProject, listini, onUpdate
   // Il pannello Listino/Fornitori a sinistra del computo: due sezioni contraibili indipendentemente, così
   // chi sta cercando nei fornitori può comprimere il listino (e viceversa) per avere più spazio su quella
   // che gli serve in quel momento, invece di scrollare dentro una colonna fissa divisa a metà.
-  const [sidebarOpen, setSidebarOpen] = useState({ listino: true, fornitori: false });
+  // embedded = computo affiancato al Rilievo planimetrico: listino chiuso all'inizio, per lasciare spazio al computo.
+  const [sidebarOpen, setSidebarOpen] = useState(() => ({ listino: !embedded, fornitori: false }));
   const toggleSidebarSection = (key) => setSidebarOpen((s) => ({ ...s, [key]: !s[key] }));
   // Listino affiancato al computo solo se c'è spazio per entrambi (card 300px + computo almeno 560px).
   // Prima le due colonne andavano a capo restringendo la finestra, ma la card del listino restava "sticky"
@@ -5461,6 +5462,12 @@ function ProjectDetailPage({ project, onBack, onUpdateProject, listini, onUpdate
 
   return (
     <div>
+      {embedded ? (
+        <div style={{ display: 'flex', alignItems: 'center', gap: 10, margin: '0 0 12px', flexWrap: 'wrap' }}>
+          <p style={{ fontSize: 18, fontWeight: 600, margin: 0, color: C.black, fontFamily: FONT }}>Computo di «{project.name}»</p>
+          <span style={{ fontSize: 11, fontWeight: 600, padding: '3px 9px', borderRadius: 999, ...badgeStyles[statusTone[latestStatus(project)]] }}>{latestStatus(project)}</span>
+        </div>
+      ) : (<>
       <p style={breadcrumb}>Gestionale / Progetti / {project.name}</p>
       <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginBottom: 6 }}>
         <button onClick={onBack} style={{ background: C.white, border: `1px solid ${C.paleGray}`, borderRadius: 999, padding: '7px 12px', fontSize: 12, fontWeight: 600, color: C.black, cursor: 'pointer' }}>‹ Progetti</button>
@@ -5469,6 +5476,7 @@ function ProjectDetailPage({ project, onBack, onUpdateProject, listini, onUpdate
         <span style={{ ...freshBadge, marginLeft: 'auto' }}>Dati aggiornati</span>
       </div>
       <p style={{ fontSize: 12, color: C.gray, margin: '0 0 18px' }}>{project.client}</p>
+      </>)}
 
       {showImportPdf && <ImportPdfComputoModal onClose={() => setShowImportPdf(false)} onConfirm={createRevisionFromPdfTotals} />}
 
@@ -5590,6 +5598,7 @@ function ProjectDetailPage({ project, onBack, onUpdateProject, listini, onUpdate
             )}
           </div>
 
+          {!embedded && <>
           <div style={{ ...card, marginBottom: 18 }}>
             <p style={{ fontWeight: 700, fontSize: 18, margin: '0 0 12px', color: C.black, fontFamily: FONT }}>Dati generali del computo</p>
             <div className="form-grid" style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12, marginBottom: 12 }}>
@@ -5701,6 +5710,8 @@ function ProjectDetailPage({ project, onBack, onUpdateProject, listini, onUpdate
               </>
             )}
           </div>
+
+          </>}
 
           <div ref={catalogSplitRef} className={`catalog-split${catalogStacked ? ' stacked' : ''}`} style={{ display: 'flex', gap: 18, alignItems: catalogStacked ? 'stretch' : 'flex-start', flexDirection: catalogStacked ? 'column' : 'row', flexWrap: 'nowrap' }}>
             <div className="listino-catalog-card" style={{ ...card, width: 300, maxWidth: '100%', flexShrink: 0, border: `2px solid ${C.maroon}`, position: 'sticky', top: 'calc(var(--header-h, 68px) + 12px)', alignSelf: 'flex-start', maxHeight: 'calc(100vh - var(--header-h, 68px) - 24px)', display: 'flex', flexDirection: 'column', gap: 10 }}>
@@ -6353,6 +6364,7 @@ function ProjectDetailPage({ project, onBack, onUpdateProject, listini, onUpdate
         </>
       )}
 
+      {!embedded && <>
       {project.revisions.length > 0 && (
         <div style={{ ...card, marginTop: 24, marginBottom: 24 }}>
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12 }}>
@@ -6560,6 +6572,7 @@ function ProjectDetailPage({ project, onBack, onUpdateProject, listini, onUpdate
           <TeamPickerModal members={teamMembers} assigned={(project.team || []).map((m) => memberFor(m)?.id).filter(Boolean)} onClose={() => setShowTeamPicker(false)} onConfirm={assignMembers} />
         )}
       </div>
+      </>}
     </div>
   );
 }
@@ -7387,7 +7400,28 @@ function PlanLinkModal({ mode, listino, computoItems, initialCode, initialComput
 // (zoom/pan) per lavorare sui dettagli; le voci di listino si scelgono da un menu a tendina con ricerca
 // invece di scrivere il codice a mano, e le aree/lunghezze già disegnate si possono ricollegare a un'altra
 // voce o modificare trascinando i punti già tracciati.
-function RilievoPage({ projects, setProjects, listini, initialProjectId, orgId }) {
+function RilievoPage({ projects, setProjects, listini, initialProjectId, orgId, renderComputo }) {
+  // Finestra divisa: a sinistra il rilievo, a destra il computo dello stesso progetto (modificabile), per
+  // vedere subito le voci che si aggiornano e correggere senza cambiare pagina. Solo su schermi larghi.
+  const [split, setSplit] = useState(false);
+  const [leftPct, setLeftPct] = useState(55);
+  const [wide, setWide] = useState(() => typeof window === 'undefined' || window.innerWidth >= 1000);
+  useEffect(() => {
+    const onResize = () => setWide(window.innerWidth >= 1000);
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, []);
+  const splitOn = split && wide && !!renderComputo;
+  const splitRef = useRef(null);
+  const startResize = (e) => {
+    e.preventDefault();
+    const box = splitRef.current?.getBoundingClientRect();
+    if (!box) return;
+    const move = (ev) => setLeftPct(Math.min(72, Math.max(32, ((ev.clientX - box.left) / box.width) * 100)));
+    const up = () => { window.removeEventListener('pointermove', move); window.removeEventListener('pointerup', up); document.body.style.cursor = ''; document.body.style.userSelect = ''; };
+    document.body.style.cursor = 'col-resize'; document.body.style.userSelect = 'none';
+    window.addEventListener('pointermove', move); window.addEventListener('pointerup', up);
+  };
   // Il progetto scelto si tiene per INDICE nell'array (non per "id"): così la selezione funziona anche se,
   // nei dati reali, due progetti finissero per condividere lo stesso id (es. importati/creati in blocco) —
   // un confronto per id in quel caso troverebbe sempre il primo progetto con quell'id, indipendentemente
@@ -7489,7 +7523,21 @@ function RilievoPage({ projects, setProjects, listini, initialProjectId, orgId }
   const [planModal, setPlanModal] = useState(null);
   // Anteprima al volo della voce collegata a una forma già disegnata, cliccandola direttamente sul disegno
   // (senza dover scorrere l'elenco sotto, che resta comunque intatto e completo).
-  const [shapePreview, setShapePreview] = useState(null); // { plId, shapeId, xPct, yPct }
+  const [shapePreview, setShapePreview] = useState(null); // { plId, shapeId, xPct, yPct } (shapeId = id della forma o del punto, kind 'shape' | 'marker')
+  // Misura selezionata (forma o punto): evidenziata sulla planimetria e nell'elenco sotto, nei due sensi.
+  const [selMeasure, setSelMeasure] = useState(null); // { plId, kind: 'shape' | 'marker', id }
+  // Più misure sovrapposte nel punto cliccato: elenco da cui scegliere quella che interessa.
+  const [hitPicker, setHitPicker] = useState(null); // { plId, x, y (px nel riquadro), xPct, yPct, hits: [{kind, id}] }
+  const isSel = (plId, kind, id) => !!selMeasure && selMeasure.plId === plId && selMeasure.kind === kind && String(selMeasure.id) === String(id);
+  // Trascinamento col tasto sinistro per spostare la vista (quando si è ingranditi), in qualunque modalità:
+  // se il mouse si muove di più di pochi pixel è uno spostamento, altrimenti resta un normale clic.
+  const panPendingRef = useRef(null);
+  const panMovedRef = useRef(false);
+  useEffect(() => {
+    const onKey = (e) => { if (e.key === 'Escape') { setSelMeasure(null); setHitPicker(null); } };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, []);
   // Lente di ingrandimento: mostra un ritaglio ingrandito della planimetria sotto il cursore mentre si
   // posizionano i punti di una nuova area/lunghezza o si trascina un punto già tracciato — utile per
   // ancorarsi con precisione a un dettaglio del disegno senza dover zoomare tutta la vista (difficile da
@@ -7652,6 +7700,102 @@ function RilievoPage({ projects, setProjects, listini, initialProjectId, orgId }
     window.addEventListener('mouseup', onUp);
     return () => { window.removeEventListener('mousemove', onMove); window.removeEventListener('mouseup', onUp); };
   }, [panDragState]);
+  useEffect(() => {
+    const onMove = (e) => {
+      const pend = panPendingRef.current;
+      if (!pend) return;
+      if (Math.abs(e.clientX - pend.x) + Math.abs(e.clientY - pend.y) < 5) return;
+      panPendingRef.current = null;
+      panMovedRef.current = true;
+      setMagnifier(null);
+      setPanDragState({ plId: pend.plId, startX: pend.x, startY: pend.y, startTx: pend.tx, startTy: pend.ty });
+    };
+    const onUp = () => { panPendingRef.current = null; };
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+    return () => { window.removeEventListener('mousemove', onMove); window.removeEventListener('mouseup', onUp); };
+  }, []);
+  const armPan = (e, plId) => {
+    if (e.button !== 0) return;
+    const view = getView(plId);
+    panMovedRef.current = false;
+    if (view.scale <= 1) return; // a vista intera non c'è nulla da spostare
+    e.preventDefault(); // niente selezione del testo mentre si trascina
+    panPendingRef.current = { plId, x: e.clientX, y: e.clientY, tx: view.tx, ty: view.ty };
+  };
+
+  // Misure sotto il punto cliccato: punti e lunghezze entro pochi pixel, aree che contengono il punto
+  // (dalla più piccola alla più grande, così una stanza dentro una zona più ampia viene prima).
+  const hitTestMeasures = (pl, clientX, clientY) => {
+    const img = imgElsRef.current[pl.id];
+    if (!img) return [];
+    const ir = img.getBoundingClientRect();
+    if (!ir.width || !ir.height) return [];
+    const px = (p) => ({ x: ir.left + (p.x / 100) * ir.width, y: ir.top + (p.y / 100) * ir.height });
+    const hits = [];
+    (pl.markers || []).forEach((m) => { const q = px(m); if (Math.hypot(q.x - clientX, q.y - clientY) <= 14) hits.push({ kind: 'marker', id: m.id, order: 0 }); });
+    const segDist = (a, b) => {
+      const dx = b.x - a.x; const dy = b.y - a.y; const len2 = dx * dx + dy * dy;
+      const t = len2 ? Math.max(0, Math.min(1, ((clientX - a.x) * dx + (clientY - a.y) * dy) / len2)) : 0;
+      return Math.hypot(a.x + t * dx - clientX, a.y + t * dy - clientY);
+    };
+    (pl.shapes || []).forEach((sh) => {
+      const pts = (sh.points || []).map(px);
+      if (pts.length < 2) return;
+      if (sh.type === 'area') {
+        let inside = false;
+        for (let i = 0, j = pts.length - 1; i < pts.length; j = i++) {
+          if (((pts[i].y > clientY) !== (pts[j].y > clientY)) && (clientX < ((pts[j].x - pts[i].x) * (clientY - pts[i].y)) / (pts[j].y - pts[i].y) + pts[i].x)) inside = !inside;
+        }
+        let near = false;
+        for (let i = 0; i < pts.length; i++) if (segDist(pts[i], pts[(i + 1) % pts.length]) <= 6) near = true;
+        if (inside || near) {
+          let a = 0; for (let i = 0, j = pts.length - 1; i < pts.length; j = i++) a += (pts[j].x + pts[i].x) * (pts[j].y - pts[i].y);
+          hits.push({ kind: 'shape', id: sh.id, order: 2, size: Math.abs(a / 2) });
+        }
+      } else {
+        let d = Infinity; for (let i = 0; i < pts.length - 1; i++) d = Math.min(d, segDist(pts[i], pts[i + 1]));
+        if (d <= 10) hits.push({ kind: 'shape', id: sh.id, order: 1, size: d });
+      }
+    });
+    return hits.sort((a, b) => a.order - b.order || (a.size || 0) - (b.size || 0));
+  };
+  const measureLabel = (pl, h) => {
+    if (h.kind === 'marker') {
+      const m = (pl.markers || []).find((x) => x.id === h.id);
+      return { color: C.maroon, title: `Punto n. ${(pl.markers || []).indexOf(m) + 1}`, sub: m ? `${m.code ? m.code + ' — ' : ''}${m.desc || ''}` : '' };
+    }
+    const sh = (pl.shapes || []).find((x) => x.id === h.id);
+    if (!sh) return { color: '#999', title: '?', sub: '' };
+    return { color: sh.color, title: `${sh.type === 'area' ? 'Area' : 'Lunghezza'} · ${(sh.value || 0).toLocaleString('it-IT', { maximumFractionDigits: 2 })} ${sh.unit}`, sub: `${sh.desc || 'Non collegata'}${sh.code ? ` (${sh.code})` : ''}` };
+  };
+  // Seleziona una misura: la evidenzia, apre il suo gruppo nell'elenco e (se richiesto) mostra la scheda.
+  const selectMeasure = (pl, kind, id, opts = {}) => {
+    setSelMeasure({ plId: pl.id, kind, id });
+    setHitPicker(null);
+    try {
+      const g = groupRilievoMeasures(pl).find((gr) => gr.rows.some((r) => (kind === 'marker' ? r.kind === 'marker' && r.m.id === id : r.kind === 'shape' && r.s.id === id)));
+      if (g) setCollapsedGroups((c) => (c[`${pl.id}|${g.key}`] ? { ...c, [`${pl.id}|${g.key}`]: false } : c));
+    } catch (e) { /* elenco non disponibile */ }
+    if (opts.preview) setShapePreview({ plId: pl.id, shapeId: id, kind, xPct: opts.xPct, yPct: opts.yPct });
+    if (opts.showOnPlan) {
+      // Dall'elenco: porta in vista la planimetria e, se è ingrandita, centra la misura.
+      const vp = viewportElsRef.current[pl.id];
+      if (vp) vp.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+      const view = getView(pl.id);
+      const img = imgElsRef.current[pl.id];
+      const pts = kind === 'marker' ? [(pl.markers || []).find((m) => m.id === id)].filter(Boolean) : ((pl.shapes || []).find((x) => x.id === id)?.points || []);
+      if (view.scale > 1 && vp && img && pts.length) {
+        const cxp = pts.reduce((n, p) => n + p.x, 0) / pts.length; const cyp = pts.reduce((n, p) => n + p.y, 0) / pts.length;
+        const vr = vp.getBoundingClientRect(); const baseW = img.offsetWidth; const baseH = img.offsetHeight;
+        setPlanView((v) => ({ ...v, [pl.id]: { ...view, tx: vr.width / 2 - (cxp / 100) * baseW * view.scale, ty: vr.height / 2 - (cyp / 100) * baseH * view.scale } }));
+      }
+    }
+  };
+  const scrollToMeasureRow = (plId, kind, id) => {
+    const el = document.getElementById(`ril-row-${plId}-${kind}-${id}`);
+    if (el) el.scrollIntoView({ block: 'center', behavior: 'smooth' });
+  };
 
   // Converte una posizione del mouse (coordinate schermo) nella percentuale 0-100 sul contenuto "base"
   // (non trasformato) della planimetria — tiene conto sia dello zoom/pan correnti sia delle dimensioni
@@ -7877,7 +8021,7 @@ function RilievoPage({ projects, setProjects, listini, initialProjectId, orgId }
   const openShapeLinkModal = (plId, shape) => setPlanModal({ kind: 'shape-edit', plId, shapeId: shape.id });
 
   // --- Modifica forma: trascinamento dei vertici già tracciati ---
-  const startEditShape = (pl, shape) => { setPlanModal(null); setShapePreview(null); setEditingShape({ plId: pl.id, shapeId: shape.id, points: shape.points.map((p) => ({ ...p })) }); };
+  const startEditShape = (pl, shape) => { setPlanModal(null); setShapePreview(null); setSelMeasure({ plId: pl.id, kind: 'shape', id: shape.id }); setEditingShape({ plId: pl.id, shapeId: shape.id, points: shape.points.map((p) => ({ ...p })) }); };
   const cancelEditShape = () => setEditingShape(null);
   const saveEditShape = () => {
     if (!editingShape) return;
@@ -7938,14 +8082,15 @@ function RilievoPage({ projects, setProjects, listini, initialProjectId, orgId }
   }
 
   return (
-    <div>
+    <div ref={splitRef} style={splitOn ? { display: 'flex', alignItems: 'flex-start' } : undefined}>
+    <div style={splitOn ? { flex: `0 0 ${leftPct}%`, minWidth: 0 } : undefined}>
       <p style={{ fontSize: 12, color: '#9A8F86', margin: '0 0 6px' }}>Gestionale / Rilievo planimetrico</p>
       <div style={{ display: 'flex', alignItems: 'flex-start', gap: 10, marginBottom: 6, flexWrap: 'wrap', justifyContent: 'space-between' }}>
         <h1 style={{ margin: 0, fontFamily: FONT, fontSize: 'clamp(28px, 4vw, 38px)', fontWeight: 200, letterSpacing: '-.03em', color: C.black }}>Rilievo planimetrico</h1>
         <span style={{ fontSize: 11, fontWeight: 500, padding: '3px 10px', borderRadius: 999, background: C.accentSoft, color: C.maroon }}>Dati aggiornati</span>
       </div>
       <p style={{ fontSize: 13, fontWeight: 300, color: '#8B8178', margin: '0 0 18px', maxWidth: 680 }}>
-        Scegli il progetto, carica la planimetria, calibra la scala cliccando due punti di cui conosci la distanza reale, poi disegna aree, lunghezze e volumi direttamente sopra il disegno: ogni misura collegata a una voce di listino finisce con un click nel computo, senza scriverla a mano. Usa i controlli in alto a destra sopra l'immagine (🖐 ／ － ＋) per ingrandire e spostare la vista.
+        Scegli il progetto, carica la planimetria, calibra la scala cliccando due punti di cui conosci la distanza reale, poi disegna aree, lunghezze e volumi direttamente sopra il disegno: ogni misura collegata a una voce di listino finisce con un click nel computo, senza scriverla a mano. Usa i controlli in alto a destra sopra l'immagine (－ ＋) per ingrandire; da ingrandita la sposti trascinandola con il tasto sinistro. Clicca una misura per evidenziarla, anche nell'elenco sotto (Esc toglie la selezione).
       </p>
 
       <div style={{ background: C.white, border: `1px solid ${C.paleGray}`, borderRadius: 14, padding: '18px 22px', marginBottom: 16, display: 'flex', alignItems: 'center', gap: 14, flexWrap: 'wrap' }}>
@@ -7963,6 +8108,11 @@ function RilievoPage({ projects, setProjects, listini, initialProjectId, orgId }
         </div>
         {(!project.revisions || project.revisions.length === 0) && (
           <span style={{ fontSize: 11, color: C.midGray, fontWeight: 600 }}>Questo progetto non ha ancora un computo: verrà creata automaticamente la "Revisione 1" non appena colleghi la prima misura al listino.</span>
+        )}
+        {renderComputo && wide && (
+          <button onClick={() => setSplit((v) => !v)} title="Dividi la finestra: a destra il computo del progetto, aggiornato mentre misuri" style={{ marginLeft: 'auto', border: splitOn ? 'none' : `1px solid ${C.maroon}`, background: splitOn ? C.maroon : C.white, color: splitOn ? C.white : C.maroon, borderRadius: 999, padding: '9px 16px', fontSize: 12.5, fontWeight: 500, fontFamily: FONT, cursor: 'pointer', whiteSpace: 'nowrap' }}>
+            {splitOn ? '✕ Chiudi il computo affiancato' : '◧ Affianca il computo'}
+          </button>
         )}
       </div>
 
@@ -8052,12 +8202,25 @@ function RilievoPage({ projects, setProjects, listini, initialProjectId, orgId }
 
               <div
                 ref={(el) => { viewportElsRef.current[pl.id] = el; }}
-                onMouseDown={(e) => { if (mode === 'sposta') startPan(e, pl.id); }}
+                onMouseDown={(e) => { if (mode === 'sposta') startPan(e, pl.id); else armPan(e, pl.id); }}
                 onClick={(e) => {
+                  if (panMovedRef.current) { panMovedRef.current = false; return; } // era uno spostamento della vista
                   setShapePreview(null);
+                  setHitPicker(null);
                   if (mode === 'sposta' || isEditingThisPl) return;
                   const pct = toContentPercent(pl.id, e.clientX, e.clientY);
                   if (!pct) return;
+                  // A riposo, un clic su una o più misure le seleziona invece di aggiungere un punto.
+                  if (mode === 'punto') {
+                    const hits = hitTestMeasures(pl, e.clientX, e.clientY);
+                    if (hits.length === 1) { selectMeasure(pl, hits[0].kind, hits[0].id, { preview: true, xPct: pct.xPct, yPct: pct.yPct }); return; }
+                    if (hits.length > 1) {
+                      const vr = e.currentTarget.getBoundingClientRect();
+                      setHitPicker({ plId: pl.id, x: e.clientX - vr.left, y: e.clientY - vr.top, xPct: pct.xPct, yPct: pct.yPct, hits, maxX: vr.width });
+                      return;
+                    }
+                    if (selMeasure && selMeasure.plId === pl.id) { setSelMeasure(null); return; } // primo clic nel vuoto: toglie la selezione
+                  }
                   handlePlanClick(pl, pct.xPct, pct.yPct);
                 }}
                 onMouseMove={(e) => {
@@ -8076,7 +8239,7 @@ function RilievoPage({ projects, setProjects, listini, initialProjectId, orgId }
                   overflow: view.scale > 1 ? 'hidden' : 'visible',
                   height: view.scale > 1 ? 'min(72vh, 900px)' : 'auto',
                   background: view.scale > 1 ? '#EDEAE5' : 'transparent',
-                  cursor: mode === 'sposta' ? (view.scale <= 1 ? 'default' : (panDragState ? 'grabbing' : 'grab')) : (isEditingThisPl ? 'default' : 'crosshair'),
+                  cursor: panDragState ? 'grabbing' : mode === 'sposta' ? (view.scale <= 1 ? 'default' : 'grab') : (isEditingThisPl ? 'default' : 'crosshair'),
                   userSelect: panDragState || draggingHandle ? 'none' : 'auto',
                 }}
               >
@@ -8093,9 +8256,10 @@ function RilievoPage({ projects, setProjects, listini, initialProjectId, orgId }
                     boxShadow: '0 2px 10px rgba(0,0,0,0.18)', border: `1px solid ${C.paleGray}`,
                   }}
                 >
+                  <button onClick={() => resetView(pl.id)} disabled={view.scale <= 1} title="Torna alla visualizzazione intera" style={{ fontSize: 12, fontWeight: 600, padding: '5px 8px', borderRadius: 999, cursor: 'pointer', border: 'none', background: 'transparent', color: C.black, visibility: view.scale > 1 ? 'visible' : 'hidden' }}>⤢</button>
                   <button
                     onClick={() => setPlanMode(pl.id, mode === 'sposta' ? 'punto' : 'sposta')}
-                    title="Sposta la vista (pan), utile quando sei ingrandito"
+                    title="Sposta la vista (pan), utile quando sei ingrandito. Si può anche trascinare la planimetria tenendo premuto il tasto sinistro."
                     style={{
                       fontSize: 13, padding: '5px 8px', borderRadius: 999, cursor: 'pointer', border: 'none',
                       background: mode === 'sposta' ? C.maroon : 'transparent', color: mode === 'sposta' ? C.white : C.black,
@@ -8106,9 +8270,6 @@ function RilievoPage({ projects, setProjects, listini, initialProjectId, orgId }
                   <button onClick={() => zoomBy(pl.id, pl, 1 / 1.25)} title="Rimpicciolisci" style={{ fontSize: 13, padding: '5px 8px', borderRadius: 999, cursor: 'pointer', border: 'none', background: 'transparent', color: C.black }}>－</button>
                   <span style={{ fontSize: 11, color: C.gray, minWidth: 34, textAlign: 'center' }}>{Math.round(view.scale * 100)}%</span>
                   <button onClick={() => zoomBy(pl.id, pl, 1.25)} title="Ingrandisci" style={{ fontSize: 13, padding: '5px 8px', borderRadius: 999, cursor: 'pointer', border: 'none', background: 'transparent', color: C.black }}>＋</button>
-                  {view.scale > 1 && (
-                    <button onClick={() => resetView(pl.id)} title="Torna alla visualizzazione intera" style={{ fontSize: 11, fontWeight: 600, padding: '5px 8px', borderRadius: 999, cursor: 'pointer', border: 'none', background: 'transparent', color: C.black }}>⤢</button>
-                  )}
                 </div>
 
                 <div style={{ position: 'relative', width: '100%', transform: `translate(${view.tx}px, ${view.ty}px) scale(${view.scale})`, transformOrigin: '0 0' }}>
@@ -8129,40 +8290,34 @@ function RilievoPage({ projects, setProjects, listini, initialProjectId, orgId }
                       const isEditingThis = editingShape && editingShape.plId === pl.id && editingShape.shapeId === s.id;
                       const pts = isEditingThis ? editingShape.points : s.points;
                       const ptsAttr = pts.map((p) => `${p.x},${p.y}`).join(' ');
-                      // Si può cliccare una forma già disegnata per vederne l'anteprima (voce collegata, valore)
-                      // solo "a riposo" (modalità punto, non mentre si sta disegnando/calibrando/modificando):
-                      // altrimenti il click deve continuare a passare al contenitore sotto, come già succedeva.
-                      const previewClickable = mode === 'punto' && !isEditingThisPl;
-                      const onShapeClick = (e) => {
-                        if (!previewClickable) return;
-                        e.stopPropagation();
-                        const pct = toContentPercent(pl.id, e.clientX, e.clientY);
-                        setShapePreview({ plId: pl.id, shapeId: s.id, xPct: pct ? pct.xPct : pts[0].x, yPct: pct ? pct.yPct : pts[0].y });
-                      };
+                      // Misura selezionata (dall'elenco o con un clic sulla planimetria): alone giallo e bordo
+                      // tratteggiato che scorre; le altre misure si attenuano, così si vede subito quale è.
+                      const selHere = selMeasure && selMeasure.plId === pl.id;
+                      const sel = isEditingThis || isSel(pl.id, 'shape', s.id);
+                      const dim = selHere && !sel ? 0.28 : 1;
+                      const sw = sel ? 1.5 : 1;
                       return (
-                        <React.Fragment key={s.id}>
+                        <g key={s.id} style={{ opacity: dim, pointerEvents: 'none' }}>
+                          {sel && (s.type === 'area'
+                            ? <polygon points={ptsAttr} fill="none" stroke="#FFD43B" strokeOpacity={0.9} strokeWidth={14} strokeLinejoin="round" vectorEffect="non-scaling-stroke" />
+                            : <polyline points={ptsAttr} fill="none" stroke="#FFD43B" strokeOpacity={0.9} strokeWidth={16} strokeLinecap="round" strokeLinejoin="round" vectorEffect="non-scaling-stroke" />)}
                           {s.type === 'area' ? (
                             <>
                               {/* Spessori in pixel a schermo (non-scaling-stroke): ben visibili a qualunque zoom,
                                   con un alone bianco sotto perché la linea si stacchi anche sui disegni scuri. */}
-                              <polygon points={ptsAttr} fill="none" stroke="#fff" strokeOpacity={0.85} strokeWidth={isEditingThis ? 6 : 5} strokeLinejoin="round" vectorEffect="non-scaling-stroke" style={{ pointerEvents: 'none' }} />
-                              <polygon
-                                points={ptsAttr} fill={s.color} fillOpacity={0.22} stroke={s.color} strokeWidth={isEditingThis ? 3.5 : 2.5} strokeLinejoin="round"
-                                vectorEffect="non-scaling-stroke"
-                                style={{ pointerEvents: previewClickable ? 'auto' : 'none', cursor: previewClickable ? 'pointer' : 'inherit' }}
-                                onClick={onShapeClick}
-                              />
+                              <polygon points={ptsAttr} fill="none" stroke="#fff" strokeOpacity={0.85} strokeWidth={5 * sw} strokeLinejoin="round" vectorEffect="non-scaling-stroke" />
+                              <polygon points={ptsAttr} fill={s.color} fillOpacity={sel ? 0.38 : 0.22} stroke={s.color} strokeWidth={2.5 * sw} strokeLinejoin="round" vectorEffect="non-scaling-stroke" />
                             </>
                           ) : (
                             <>
-                              {/* Bersaglio di click invisibile e più largo della linea vera, altrimenti una
-                                  lunghezza sottile sarebbe troppo difficile da colpire con un click. */}
-                              <polyline points={ptsAttr} fill="none" stroke="transparent" strokeWidth={16} vectorEffect="non-scaling-stroke" style={{ pointerEvents: previewClickable ? 'auto' : 'none', cursor: previewClickable ? 'pointer' : 'inherit' }} onClick={onShapeClick} />
-                              <polyline points={ptsAttr} fill="none" stroke="#fff" strokeOpacity={0.85} strokeWidth={isEditingThis ? 7 : 6} strokeLinecap="round" strokeLinejoin="round" vectorEffect="non-scaling-stroke" style={{ pointerEvents: 'none' }} />
-                              <polyline points={ptsAttr} fill="none" stroke={s.color} strokeWidth={isEditingThis ? 4 : 3} strokeLinecap="round" strokeLinejoin="round" vectorEffect="non-scaling-stroke" style={{ pointerEvents: 'none' }} />
+                              <polyline points={ptsAttr} fill="none" stroke="#fff" strokeOpacity={0.85} strokeWidth={6 * sw} strokeLinecap="round" strokeLinejoin="round" vectorEffect="non-scaling-stroke" />
+                              <polyline points={ptsAttr} fill="none" stroke={s.color} strokeWidth={3 * sw} strokeLinecap="round" strokeLinejoin="round" vectorEffect="non-scaling-stroke" />
                             </>
                           )}
-                        </React.Fragment>
+                          {sel && (s.type === 'area'
+                            ? <polygon className="ril-sel-dash" points={ptsAttr} fill="none" stroke="#1E1A18" strokeWidth={1.6} strokeDasharray="6 5" vectorEffect="non-scaling-stroke" />
+                            : <polyline className="ril-sel-dash" points={ptsAttr} fill="none" stroke="#1E1A18" strokeWidth={1.6} strokeDasharray="6 5" vectorEffect="non-scaling-stroke" />)}
+                        </g>
                       );
                     })}
                     {draft.length > 0 && (
@@ -8197,30 +8352,52 @@ function RilievoPage({ projects, setProjects, listini, initialProjectId, orgId }
                   })()}
 
                   {shapePreview && shapePreview.plId === pl.id && (() => {
-                    const previewShape = (pl.shapes || []).find((s) => s.id === shapePreview.shapeId);
-                    if (!previewShape) return null;
+                    const isMk = shapePreview.kind === 'marker';
+                    const previewShape = isMk ? null : (pl.shapes || []).find((s) => s.id === shapePreview.shapeId);
+                    const previewMarker = isMk ? (pl.markers || []).find((m) => m.id === shapePreview.shapeId) : null;
+                    if (!previewShape && !previewMarker) return null;
+                    const act = { border: `1px solid ${C.paleGray}`, background: C.white, borderRadius: 999, padding: '3px 8px', fontSize: 11, cursor: 'pointer', color: C.black, fontFamily: FONT };
                     return (
                       <div
                         onClick={(e) => e.stopPropagation()}
+                        onMouseDown={(e) => e.stopPropagation()}
                         style={{
                           position: 'absolute', left: `${shapePreview.xPct}%`, top: `${shapePreview.yPct}%`,
                           transform: `scale(${1 / view.scale}) translate(-50%, calc(-100% - 14px))`, transformOrigin: 'bottom center',
-                          background: C.white, borderRadius: 10, padding: '8px 10px', minWidth: 180, maxWidth: 240,
+                          background: C.white, borderRadius: 10, padding: '8px 10px', minWidth: 200, maxWidth: 260,
                           boxShadow: '0 4px 16px rgba(0,0,0,0.25)', border: `1px solid ${C.paleGray}`, zIndex: 7, pointerEvents: 'auto',
                         }}
                       >
                         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 6 }}>
-                          <span style={{ width: 9, height: 9, borderRadius: 3, background: previewShape.color, flexShrink: 0, marginTop: 3 }} />
-                          <button onClick={() => setShapePreview(null)} style={{ border: 'none', background: 'none', color: C.gray, cursor: 'pointer', fontSize: 12, padding: 0, marginLeft: 'auto' }}>✕</button>
+                          <span style={{ width: 9, height: 9, borderRadius: 3, background: previewShape ? previewShape.color : C.maroon, flexShrink: 0, marginTop: 3 }} />
+                          <button onClick={() => { setShapePreview(null); setSelMeasure(null); }} style={{ border: 'none', background: 'none', color: C.gray, cursor: 'pointer', fontSize: 12, padding: 0, marginLeft: 'auto' }}>✕</button>
                         </div>
-                        <p style={{ fontSize: 12, fontWeight: 700, color: C.black, margin: '2px 0 1px' }}>
-                          {previewShape.desc}{previewShape.code ? ` (${previewShape.code})` : ''}
-                        </p>
-                        <p style={{ fontSize: 12, color: C.maroon, fontWeight: 700, margin: 0 }}>
-                          {previewShape.value.toLocaleString('it-IT', { maximumFractionDigits: 2 })} {previewShape.unit}{shapeHeightLabel(previewShape)}
-                        </p>
-                        {!previewShape.code && !previewShape.computoItemId && (
-                          <p style={{ fontSize: 10.5, color: C.gray, margin: '2px 0 0' }}>Non ancora collegata a una voce.</p>
+                        {previewShape ? (
+                          <>
+                            <p style={{ fontSize: 12, fontWeight: 700, color: C.black, margin: '2px 0 1px' }}>
+                              {previewShape.desc}{previewShape.code ? ` (${previewShape.code})` : ''}
+                            </p>
+                            <p style={{ fontSize: 12, color: C.maroon, fontWeight: 700, margin: 0 }}>
+                              {previewShape.value.toLocaleString('it-IT', { maximumFractionDigits: 2 })} {previewShape.unit}{shapeHeightLabel(previewShape)}
+                            </p>
+                            {!previewShape.code && !previewShape.computoItemId && (
+                              <p style={{ fontSize: 10.5, color: C.gray, margin: '2px 0 0' }}>Non ancora collegata a una voce.</p>
+                            )}
+                            <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap', marginTop: 6 }}>
+                              <button style={act} onClick={() => { setShapePreview(null); openShapeLinkModal(pl.id, previewShape); }}>✏️ Voce</button>
+                              <button style={act} onClick={() => startEditShape(pl, previewShape)}>✏️ Forma</button>
+                              <button style={act} onClick={() => scrollToMeasureRow(pl.id, 'shape', previewShape.id)}>↓ Nell'elenco</button>
+                            </div>
+                          </>
+                        ) : (
+                          <>
+                            <p style={{ fontSize: 12, fontWeight: 700, color: C.black, margin: '2px 0 1px' }}>Punto n. {pl.markers.indexOf(previewMarker) + 1}</p>
+                            <p style={{ fontSize: 12, color: C.darkGray, margin: 0 }}>{previewMarker.code ? `${previewMarker.code} — ` : ''}{previewMarker.desc}</p>
+                            <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap', marginTop: 6 }}>
+                              <button style={act} onClick={() => scrollToMeasureRow(pl.id, 'marker', previewMarker.id)}>↓ Nell'elenco</button>
+                              <button style={{ ...act, color: C.maroon }} onClick={() => { if (confirm(`Rimuovere il punto n. ${pl.markers.indexOf(previewMarker) + 1}?`)) { setShapePreview(null); setSelMeasure(null); removePunto(pl.id, previewMarker.id); } }}>🗑 Rimuovi</button>
+                            </div>
+                          </>
                         )}
                       </div>
                     );
@@ -8229,19 +8406,61 @@ function RilievoPage({ projects, setProjects, listini, initialProjectId, orgId }
                   {pl.markers.map((m) => (
                     <div
                       key={m.id}
-                      onClick={(e) => { e.stopPropagation(); if (confirm(`Rimuovere il punto "${m.desc}"?`)) removePunto(pl.id, m.id); }}
-                      title={`${m.code ? m.code + ' — ' : ''}${m.desc} (clicca per rimuovere)`}
+                      onMouseDown={(e) => e.stopPropagation()}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        if (isEditingThisPl) return;
+                        const pct = toContentPercent(pl.id, e.clientX, e.clientY);
+                        const hits = hitTestMeasures(pl, e.clientX, e.clientY);
+                        if (hits.length > 1) {
+                          const vr = viewportElsRef.current[pl.id]?.getBoundingClientRect();
+                          if (vr) { setShapePreview(null); setHitPicker({ plId: pl.id, x: e.clientX - vr.left, y: e.clientY - vr.top, xPct: pct?.xPct ?? m.x, yPct: pct?.yPct ?? m.y, hits, maxX: vr.width }); return; }
+                        }
+                        selectMeasure(pl, 'marker', m.id, { preview: true, xPct: m.x, yPct: m.y });
+                      }}
+                      title={`${m.code ? m.code + ' — ' : ''}${m.desc} (clicca per selezionarlo)`}
                       style={{
-                        position: 'absolute', left: `${m.x}%`, top: `${m.y}%`, transform: `translate(-50%, -50%) scale(${1 / view.scale})`,
+                        position: 'absolute', left: `${m.x}%`, top: `${m.y}%`, transform: `translate(-50%, -50%) scale(${(isSel(pl.id, 'marker', m.id) ? 1.35 : 1) / view.scale})`,
                         width: 22, height: 22, borderRadius: 999, background: C.maroon, color: C.white,
                         display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: 10, fontWeight: 700,
-                        border: '2px solid white', boxShadow: '0 1px 3px rgba(0,0,0,0.3)', cursor: 'pointer', pointerEvents: 'auto',
+                        border: '2px solid white', boxShadow: isSel(pl.id, 'marker', m.id) ? '0 0 0 4px #FFD43B, 0 1px 6px rgba(0,0,0,0.4)' : '0 1px 3px rgba(0,0,0,0.3)', cursor: 'pointer', pointerEvents: 'auto',
+                        opacity: selMeasure && selMeasure.plId === pl.id && !isSel(pl.id, 'marker', m.id) ? 0.4 : 1, zIndex: isSel(pl.id, 'marker', m.id) ? 3 : undefined,
                       }}
                     >
                       {pl.markers.indexOf(m) + 1}
                     </div>
                   ))}
                 </div>
+
+                {hitPicker && hitPicker.plId === pl.id && (
+                  <div
+                    onClick={(e) => e.stopPropagation()}
+                    onMouseDown={(e) => e.stopPropagation()}
+                    style={{ position: 'absolute', left: Math.max(8, Math.min(hitPicker.x + 10, (hitPicker.maxX || 600) - 270)), top: hitPicker.y + 10, zIndex: 9, background: C.white, borderRadius: 12, boxShadow: '0 6px 22px rgba(0,0,0,0.25)', border: `1px solid ${C.paleGray}`, padding: 6, width: 260 }}
+                  >
+                    <div style={{ display: 'flex', alignItems: 'center', padding: '4px 6px 6px' }}>
+                      <span style={{ fontSize: 11.5, fontWeight: 700, color: C.darkGray }}>{hitPicker.hits.length} misure in questo punto: scegli quale</span>
+                      <button onClick={() => setHitPicker(null)} style={{ marginLeft: 'auto', border: 'none', background: 'none', color: C.gray, cursor: 'pointer', fontSize: 12 }}>✕</button>
+                    </div>
+                    {hitPicker.hits.map((h) => {
+                      const lb = measureLabel(pl, h);
+                      return (
+                        <button
+                          key={`${h.kind}-${h.id}`}
+                          onMouseEnter={() => setSelMeasure({ plId: pl.id, kind: h.kind, id: h.id })}
+                          onClick={() => selectMeasure(pl, h.kind, h.id, { preview: true, xPct: hitPicker.xPct, yPct: hitPicker.yPct })}
+                          style={{ display: 'flex', alignItems: 'center', gap: 8, width: '100%', textAlign: 'left', border: 'none', background: isSel(pl.id, h.kind, h.id) ? '#FFF4C7' : 'transparent', borderRadius: 8, padding: '7px 8px', cursor: 'pointer', fontFamily: FONT }}
+                        >
+                          <span style={{ width: 12, height: 12, borderRadius: h.kind === 'marker' ? 999 : 3, background: lb.color, flexShrink: 0 }} />
+                          <span style={{ minWidth: 0 }}>
+                            <span style={{ display: 'block', fontSize: 12.5, fontWeight: 600, color: C.black }}>{lb.title}</span>
+                            <span style={{ display: 'block', fontSize: 11.5, color: C.gray, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{lb.sub}</span>
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
 
                 {/* Lente di ingrandimento: FUORI dal div trasformato (scale/pan), così resta sempre della
                     stessa dimensione a schermo e posizionata in pixel reali rispetto al cursore, indipendente
@@ -8314,24 +8533,24 @@ function RilievoPage({ projects, setProjects, listini, initialProjectId, orgId }
                         <span style={{ fontSize: 12.5, color: '#4A403C' }}>{g.rows.length} misur{g.rows.length === 1 ? 'a' : 'e'} · <b>{totLabel(g.rows)}</b></span>
                       </div>
                       {!isClosed && g.rows.map((r) => r.kind === 'marker' ? (
-                    <div key={'m' + r.m.id} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap', padding: '6px 0 6px 18px', borderBottom: `1px solid ${C.paleGray}` }}>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
+                    <div key={'m' + r.m.id} id={`ril-row-${pl.id}-marker-${r.m.id}`} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap', padding: '6px 6px 6px 18px', borderBottom: `1px solid ${C.paleGray}`, ...(isSel(pl.id, 'marker', r.m.id) ? { background: '#FFF4C7', boxShadow: `inset 4px 0 0 ${C.maroon}`, borderRadius: 6 } : {}) }}>
+                      <div onClick={() => selectMeasure(pl, 'marker', r.m.id, { showOnPlan: true })} title="Mostra sulla planimetria" style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0, cursor: 'pointer' }}>
                         <span style={{ width: 18, height: 18, borderRadius: 999, background: C.maroon, color: C.white, fontSize: 9, fontWeight: 700, display: 'inline-flex', alignItems: 'center', justifyContent: 'center', flexShrink: 0 }}>{pl.markers.indexOf(r.m) + 1}</span>
                         <span style={{ fontSize: 12, color: C.black, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>Punto n. {pl.markers.indexOf(r.m) + 1}{r.itemLabel ? ` — ${r.itemLabel}` : ''}</span>
                       </div>
                       <button onClick={() => { if (confirm(`Rimuovere il punto n. ${pl.markers.indexOf(r.m) + 1}?`)) removePunto(pl.id, r.m.id); }} style={{ ...rowBtnStyle, color: C.maroon }}>🗑</button>
                     </div>
                   ) : (() => { const s = r.s; return (
-                    <div key={s.id} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap', padding: '6px 0 6px 18px', borderBottom: `1px solid ${C.paleGray}` }}>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
+                    <div key={s.id} id={`ril-row-${pl.id}-shape-${s.id}`} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap', padding: '6px 6px 6px 18px', borderBottom: `1px solid ${C.paleGray}`, ...(isSel(pl.id, 'shape', s.id) ? { background: '#FFF4C7', boxShadow: `inset 4px 0 0 ${C.maroon}`, borderRadius: 6 } : {}) }}>
+                      <div onClick={(e) => { if (e.target.tagName !== 'INPUT') selectMeasure(pl, 'shape', s.id, { showOnPlan: true }); }} title="Mostra sulla planimetria" style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0, cursor: 'pointer' }}>
                         <input type="color" value={/^#[0-9a-f]{6}$/i.test(s.color || '') ? s.color : '#D62828'} onChange={(e) => setShapeColor(pl.id, s.id, e.target.value)} title="Cambia il colore di questa misura" style={{ width: 22, height: 20, padding: 0, border: 'none', background: 'transparent', cursor: 'pointer', flexShrink: 0 }} />
-                        <span style={{ fontSize: 12, color: C.black, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                        <span style={{ fontSize: 12, color: C.black, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', fontWeight: isSel(pl.id, 'shape', s.id) ? 700 : 400 }}>
                           {r.itemLabel || s.desc}{!r.itemLabel && s.code ? ` (${s.code})` : ''} — <strong>{s.value.toLocaleString('it-IT', { maximumFractionDigits: 2 })} {s.unit}</strong>{shapeHeightLabel(s)}
                         </span>
                       </div>
                       <div style={{ display: 'flex', gap: 6, flexShrink: 0 }}>
-                        <button onClick={() => openShapeLinkModal(pl.id, s)} style={rowBtnStyle}>✏️ Voce</button>
-                        <button onClick={() => startEditShape(pl, s)} style={rowBtnStyle}>✏️ Forma</button>
+                        <button onClick={() => { setSelMeasure({ plId: pl.id, kind: 'shape', id: s.id }); openShapeLinkModal(pl.id, s); }} style={rowBtnStyle}>✏️ Voce</button>
+                        <button onClick={() => { selectMeasure(pl, 'shape', s.id, { showOnPlan: true }); startEditShape(pl, s); }} style={rowBtnStyle}>✏️ Forma</button>
                         <button onClick={() => duplicatePlanShape(pl.id, s)} title="Duplica questa misura per collegarla anche a un'altra voce di listino" style={rowBtnStyle}>⧉ Duplica</button>
                         {s.computoItemId ? (
                           <button onClick={() => updateShapeInComputo(s)} style={rowBtnStyle} title="Inserisce o aggiorna questa misura nel dettaglio della voce, nei computi che scegli">✎ Aggiorna computo…</button>
@@ -8365,6 +8584,22 @@ function RilievoPage({ projects, setProjects, listini, initialProjectId, orgId }
           onConfirm={handlePlanModalConfirm}
         />
       )}
+    </div>
+    {splitOn && (
+      <>
+        <div onPointerDown={startResize} title="Trascina per allargare o restringere le due parti" style={{ flex: '0 0 14px', alignSelf: 'stretch', cursor: 'col-resize', display: 'flex', justifyContent: 'center', touchAction: 'none' }}>
+          <div style={{ width: 4, borderRadius: 4, background: C.paleGray, margin: '0 5px' }} />
+        </div>
+        <div style={{ flex: 1, minWidth: 0, position: 'sticky', top: 'calc(var(--header-h, 68px) + 8px)', height: 'calc(100vh - var(--header-h, 68px) - 16px)' }}>
+          <div style={{ height: '100%', overflowY: 'auto', overflowX: 'hidden', background: '#FAF9F6', border: `1px solid ${C.paleGray}`, borderRadius: 14, padding: '14px 14px 30px', '--header-h': '0px' }}>
+            <div style={{ display: 'flex', justifyContent: 'flex-end', marginBottom: 4 }}>
+              <button onClick={() => setSplit(false)} style={{ border: `1px solid ${C.paleGray}`, background: C.white, borderRadius: 999, padding: '5px 12px', fontSize: 12, cursor: 'pointer', fontFamily: FONT }}>✕ Chiudi computo</button>
+            </div>
+            {renderComputo(project.id)}
+          </div>
+        </div>
+      </>
+    )}
     </div>
   );
 }
@@ -12949,6 +13184,9 @@ export default function GestionaleEdilePreview() {
         body { font-family: ${FONT}; }
         html, body, #root { max-width: 100%; overflow-x: clip; }
         body { -webkit-font-smoothing: antialiased; -moz-osx-font-smoothing: grayscale; }
+        /* Misura selezionata nel Rilievo planimetrico: bordo tratteggiato che scorre. */
+        @keyframes rilDash { to { stroke-dashoffset: -22; } }
+        .ril-sel-dash { animation: rilDash 0.9s linear infinite; }
         .team-card:hover { border-color: #CFC4B6 !important; }
         .export-menu-item:hover { background: #F6F3EE !important; }
         @media (max-width: 700px) { .computo-toolbar > div { border-right: none !important; padding: 6px 10px !important; } }
@@ -13247,7 +13485,31 @@ export default function GestionaleEdilePreview() {
           )}
           {page === 'computi' && <ComputiPage projects={projects} setProjects={setProjects} onOpenProject={openProject} onOpenRevision={openRevisionInProject} requestPdf={requestPdf} />}
           {page === 'confronto' && <ConfrontoPage projects={projects} />}
-          {page === 'rilievo' && <RilievoPage projects={projects} setProjects={setProjects} listini={listini} initialProjectId={rilievoProjectId} orgId={profile?.org_id} />}
+          {page === 'rilievo' && (
+            <RilievoPage
+              projects={projects} setProjects={setProjects} listini={listini} initialProjectId={rilievoProjectId} orgId={profile?.org_id}
+              renderComputo={(projectId) => {
+                const p = projects.find((x) => x.id === projectId);
+                if (!p) return null;
+                return (
+                  <ProjectDetailPage
+                    key={`emb-${projectId}`}
+                    embedded
+                    project={p}
+                    onBack={() => {}}
+                    onUpdateProject={(updated) => setProjects(projects.map((x) => (x.id === updated.id ? updated : x)))}
+                    listini={listini}
+                    onUpdateListini={updateListini}
+                    fornitoriCatalog={fornitoriCatalog}
+                    initialRevisionId={null}
+                    requestPdf={requestPdf}
+                    profile={profile}
+                    studioSettings={studioSettings}
+                  />
+                );
+              }}
+            />
+          )}
           {page === 'fornitori' &&<FornitoriPage projects={projects} setProjects={setProjects} catalog={fornitoriCatalog} setCatalog={setFornitoriCatalog} />}
           {page === 'team' && <TeamPage profile={profile} onProfileChange={setProfile} />}
           {page === 'impostazioni' && <ImpostazioniPage settings={studioSettings} onUpdate={(patch) => setStudioSettings((s) => ({ ...s, ...patch }))} />}
