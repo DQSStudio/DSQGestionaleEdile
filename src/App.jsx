@@ -6852,6 +6852,31 @@ function addComputoItemToProject(project, voce, qty = '1') {
 // riga ricorda la forma/il punto da cui viene (info.ref): ripremendo "Aggiorna computo" sulla stessa forma
 // la riga viene aggiornata, non aggiunta una seconda volta (niente quantità contate due volte).
 // Una voce con quantità manuale viene trasformata in righe: la quantità che aveva diventa la prima riga.
+// Nota di una misura del rilievo dentro la descrizione della riga del computo: "… — Nota: testo".
+const rilievoNoteSuffix = (note) => (note && String(note).trim() ? ` — Nota: ${String(note).trim()}` : '');
+const stripRilievoNote = (descr) => String(descr || '').replace(/ — Nota: [\s\S]*$/, '');
+// Aggiorna la nota nelle righe del computo che vengono da quella misura (solo revisioni modificabili: quelle
+// approvate restano com'erano). Restituisce le revisioni aggiornate.
+function applyRilievoNoteToRevisions(revisions, ref, note) {
+  return (revisions || []).map((rev) => {
+    if (!isRevisionEditable(rev)) return rev;
+    let touched = false;
+    const items = (rev.items || []).map((it) => {
+      if (it.type === 'subtotal' || !it.misurazioni) return it;
+      let changed = false;
+      const misurazioni = it.misurazioni.map((g) => ({ ...g, rows: (g.rows || []).map((r) => {
+        if (r.rilievoRef == null || String(r.rilievoRef) !== String(ref)) return r;
+        changed = true;
+        return { ...r, descr: stripRilievoNote(r.descr) + rilievoNoteSuffix(note), nota: note || '' };
+      }) }));
+      if (!changed) return it;
+      touched = true;
+      return { ...it, misurazioni };
+    });
+    return touched ? { ...rev, items } : rev;
+  });
+}
+
 function incrementComputoItemQty(project, itemId, deltaNum, info = {}) {
   let revisions = project.revisions || [];
   if (!revisions.length || !deltaNum) return { project, ok: false };
@@ -6873,9 +6898,9 @@ function incrementComputoItemQty(project, itemId, deltaNum, info = {}) {
       rows = parseEuro(it.qty) ? [{ segno: '+', parUg: '', lung: '', larg: '', hPeso: '', valore: fmt(parseEuro(it.qty)), descr: 'Quantità già presente (inserita a mano)' }] : [];
     }
     const oggi = itDate(isoToday());
-    const newRow = { segno: '+', parUg: '', lung: '', larg: '', hPeso: '', valore: fmt(deltaNum), descr: `${info.label || 'Misura dal rilievo planimetrico'} · inserita il ${oggi}`, rilievoRef: info.ref ?? null, rilievoPlan: info.plan || null, rilievoData: isoToday() };
+    const newRow = { segno: '+', parUg: '', lung: '', larg: '', hPeso: '', valore: fmt(deltaNum), descr: `${info.label || 'Misura dal rilievo planimetrico'} · inserita il ${oggi}${rilievoNoteSuffix(info.note)}`, rilievoRef: info.ref ?? null, rilievoPlan: info.plan || null, rilievoData: isoToday(), nota: info.note || '' };
     if (info.ref != null && rows.some((r) => r.rilievoRef === info.ref)) {
-      rows = rows.map((r) => (r.rilievoRef === info.ref ? { ...r, valore: newRow.valore, descr: `${info.label || 'Misura dal rilievo planimetrico'} · aggiornata il ${oggi}`, rilievoPlan: newRow.rilievoPlan, rilievoData: newRow.rilievoData } : r));
+      rows = rows.map((r) => (r.rilievoRef === info.ref ? { ...r, valore: newRow.valore, descr: `${info.label || 'Misura dal rilievo planimetrico'} · aggiornata il ${oggi}${rilievoNoteSuffix(info.note)}`, rilievoPlan: newRow.rilievoPlan, rilievoData: newRow.rilievoData, nota: info.note || '' } : r));
       replaced = true;
     } else {
       rows = [...rows, newRow];
@@ -7094,7 +7119,7 @@ function applyRilievoToRevisions(project, entries, revisionIdx, opts = {}) {
     entries.forEach((e) => {
       if (!e.value) return;
       const oggi = itDate(isoToday());
-      const row = { segno: '+', parUg: '', lung: '', larg: '', hPeso: '', valore: fmt(e.value), descr: `${e.label || 'Misura dal rilievo planimetrico'} · inserita il ${oggi}`, rilievoRef: e.ref, rilievoPlan: e.plan || null, rilievoData: isoToday() };
+      const row = { segno: '+', parUg: '', lung: '', larg: '', hPeso: '', valore: fmt(e.value), descr: `${e.label || 'Misura dal rilievo planimetrico'} · inserita il ${oggi}${rilievoNoteSuffix(e.note)}`, rilievoRef: e.ref, rilievoPlan: e.plan || null, rilievoData: isoToday(), nota: e.note || '' };
       let idx = e.computoItemId != null ? items.findIndex((it) => it.type !== 'subtotal' && it.id === e.computoItemId) : -1;
       if (idx < 0) idx = items.findIndex((it) => it.type !== 'subtotal' && (it.misurazioni || []).some((g) => (g.rows || []).some((r) => r.rilievoRef === e.ref)));
       if (idx >= 0) {
@@ -7109,7 +7134,7 @@ function applyRilievoToRevisions(project, entries, revisionIdx, opts = {}) {
           manualRemoved += before - rows.length;
         }
         rows = rows.some((r) => r.rilievoRef === e.ref)
-          ? rows.map((r) => (r.rilievoRef === e.ref ? { ...r, valore: row.valore, descr: `${e.label || 'Misura dal rilievo planimetrico'} · aggiornata il ${oggi}`, rilievoPlan: row.rilievoPlan, rilievoData: row.rilievoData } : r))
+          ? rows.map((r) => (r.rilievoRef === e.ref ? { ...r, valore: row.valore, descr: `${e.label || 'Misura dal rilievo planimetrico'} · aggiornata il ${oggi}${rilievoNoteSuffix(e.note)}`, rilievoPlan: row.rilievoPlan, rilievoData: row.rilievoData, nota: e.note || '' } : r))
           : [...rows, row];
         items = items.map((x, i) => (i === idx ? setRows(it, rows) : x));
         updated += 1;
@@ -7257,7 +7282,7 @@ function computeShapeValue(pl, mpp, type, points, heightMin, heightMax) {
 // da dove prendere la voce: dal listino (comportamento originale, crea una nuova riga nel computo) oppure
 // da una voce già presente in quel computo (la quantità rilevata si somma a quella già inserita, invece
 // di creare una riga duplicata) — la scelta si fa qui, nel momento stesso in cui si attribuisce la misura.
-function PlanLinkModal({ mode, listino, computoItems, initialCode, initialComputoItemId, initialQty, initialHeightMin, initialHeightMax, onConfirm, onCancel }) {
+function PlanLinkModal({ mode, listino, computoItems, initialCode, initialComputoItemId, initialQty, initialHeightMin, initialHeightMax, initialNote, onConfirm, onCancel }) {
   const listinoItems = flattenListino(listino);
   const existingItems = computoItems || [];
   const hasExistingItems = existingItems.length > 0;
@@ -7273,6 +7298,7 @@ function PlanLinkModal({ mode, listino, computoItems, initialCode, initialComput
   const [qty, setQty] = useState(initialQty ?? '1');
   const [heightMin, setHeightMin] = useState(initialHeightMin != null ? String(initialHeightMin).replace('.', ',') : '');
   const [heightMax, setHeightMax] = useState(initialHeightMax != null ? String(initialHeightMax).replace('.', ',') : '');
+  const [note, setNote] = useState(initialNote || '');
 
   const activeItems = source === 'computo' ? existingItems : listinoItems;
   const filtered = (query.trim()
@@ -7304,6 +7330,7 @@ function PlanLinkModal({ mode, listino, computoItems, initialCode, initialComput
       qty: qty || '1',
       heightMin: hMinNum > 0 ? hMinNum : null,
       heightMax: hMaxNum,
+      note: note.trim(),
     });
   };
 
@@ -7378,6 +7405,10 @@ function PlanLinkModal({ mode, listino, computoItems, initialCode, initialComput
         )}
 
         {mode === 'punto' && !selected && <p style={{ fontSize: 11, color: C.maroon, margin: '0 0 12px' }}>Scegli una voce {source === 'computo' ? 'dal computo' : 'dall\'elenco'} per poter aggiungere il punto.</p>}
+
+        <label style={{ fontSize: 11, fontWeight: 700, color: C.midGray }}>Nota sulla misura (facoltativa)</label>
+        <textarea value={note} onChange={(e) => setNote(e.target.value)} rows={2} placeholder="Es. parete con nicchia, misura presa in cantiere, escluso il vano porta…" style={{ width: '100%', fontSize: 12, padding: '8px 10px', borderRadius: 8, border: `1px solid ${C.paleGray}`, margin: '4px 0 6px', fontFamily: 'inherit', resize: 'vertical', boxSizing: 'border-box' }} />
+        <p style={{ fontSize: 10.5, color: C.gray, margin: '0 0 12px' }}>La nota compare nell'elenco delle misure e nella descrizione della riga del computo.</p>
 
         <div style={{ display: 'flex', gap: 10, justifyContent: 'flex-end', marginTop: 8 }}>
           <button onClick={onCancel} style={{ background: C.darkGray, color: C.white, border: 'none', padding: '9px 14px', borderRadius: 999, fontSize: 12, fontWeight: 600, cursor: 'pointer' }}>Annulla</button>
@@ -7752,7 +7783,7 @@ function RilievoPage({ projects, setProjects, listini, initialProjectId, orgId, 
     }
     const sh = (pl.shapes || []).find((x) => x.id === h.id);
     if (!sh) return { color: '#999', title: '?', sub: '' };
-    return { color: sh.color, title: `${sh.type === 'area' ? 'Area' : 'Lunghezza'} · ${(sh.value || 0).toLocaleString('it-IT', { maximumFractionDigits: 2 })} ${sh.unit}`, sub: `${sh.desc || 'Non collegata'}${sh.code ? ` (${sh.code})` : ''}` };
+    return { color: sh.color, title: `${sh.type === 'area' ? 'Area' : 'Lunghezza'} · ${(sh.value || 0).toLocaleString('it-IT', { maximumFractionDigits: 2 })} ${sh.unit}`, sub: `${sh.desc || 'Non collegata'}${sh.code ? ` (${sh.code})` : ''}${sh.note ? ` · 📝 ${sh.note}` : ''}` };
   };
   // Seleziona una misura: la evidenzia, apre il suo gruppo nell'elenco e (se richiesto) mostra la scheda.
   const selectMeasure = (pl, kind, id, opts = {}) => {
@@ -7776,6 +7807,22 @@ function RilievoPage({ projects, setProjects, listini, initialProjectId, orgId, 
         setPlanView((v) => ({ ...v, [pl.id]: { ...view, tx: vr.width / 2 - (cxp / 100) * baseW * view.scale, ty: vr.height / 2 - (cyp / 100) * baseH * view.scale } }));
       }
     }
+  };
+  // Nota di una misura (forma o punto): si salva sulla planimetria e si aggiorna subito nelle righe del
+  // computo (revisioni modificabili) che vengono da quella misura.
+  const [noteEdit, setNoteEdit] = useState(null); // { plId, kind, id, text }
+  const saveMeasureNote = () => {
+    if (!noteEdit) return;
+    const { plId, kind, id } = noteEdit;
+    const text = (noteEdit.text || '').trim();
+    onUpdateProject({
+      ...project,
+      planimetrie: (project.planimetrie || []).map((p) => (p.id !== plId ? p : kind === 'marker'
+        ? { ...p, markers: (p.markers || []).map((m) => (m.id === id ? { ...m, note: text } : m)) }
+        : { ...p, shapes: (p.shapes || []).map((x) => (x.id === id ? { ...x, note: text } : x)) })),
+      revisions: applyRilievoNoteToRevisions(project.revisions, id, text),
+    });
+    setNoteEdit(null);
   };
   const scrollToMeasureRow = (plId, kind, id) => {
     const el = document.getElementById(`ril-row-${plId}-${kind}-${id}`);
@@ -7854,7 +7901,7 @@ function RilievoPage({ projects, setProjects, listini, initialProjectId, orgId, 
   const shapeEntry = (shape) => {
     const voce = shape.code ? flattenListino(activeListino).find((v) => v.code === shape.code) : null;
     const pl = (project.planimetrie || []).find((x) => (x.shapes || []).some((y) => y.id === shape.id));
-    return { ref: shape.id, value: shape.value, label: rilievoLabel(shape), computoItemId: shape.computoItemId ?? null, voce, plan: pl ? { id: pl.id, numero: pl.numero, titolo: pl.titolo, data: pl.dataImport } : null };
+    return { ref: shape.id, value: shape.value, label: rilievoLabel(shape), note: shape.note || '', computoItemId: shape.computoItemId ?? null, voce, plan: pl ? { id: pl.id, numero: pl.numero, titolo: pl.titolo, data: pl.dataImport } : null };
   };
   const addShapeToComputo = (shape) => {
     const e = shapeEntry(shape);
@@ -7906,7 +7953,7 @@ function RilievoPage({ projects, setProjects, listini, initialProjectId, orgId, 
   // una forma esistente) ---
   const closeModal = () => setPlanModal(null);
 
-  const handleMarkerConfirm = ({ source, code, computoItemId, qty }) => {
+  const handleMarkerConfirm = ({ source, code, computoItemId, qty, note }) => {
     if (!planModal) return;
     const { plId, xPct, yPct } = planModal;
     let withItem, ok, linkCode = null, linkComputoItemId = null, linkDesc = null, markerId = Date.now() + Math.random();
@@ -7915,7 +7962,7 @@ function RilievoPage({ projects, setProjects, listini, initialProjectId, orgId, 
       if (!existingItem) { closeModal(); return; }
       markerId = Date.now() + Math.random();
       const pl = (project.planimetrie || []).find((p) => p.id === plId);
-      const result = incrementComputoItemQty(project, computoItemId, parseEuro(qty || '0'), { ref: markerId, label: `Rilievo · ${planLabel(pl)} · punto (${qty || '0'} pz)`, plan: pl ? { id: pl.id, numero: pl.numero, titolo: pl.titolo, data: pl.dataImport } : null });
+      const result = incrementComputoItemQty(project, computoItemId, parseEuro(qty || '0'), { ref: markerId, note: note || '', label: `Rilievo · ${planLabel(pl)} · punto (${qty || '0'} pz)`, plan: pl ? { id: pl.id, numero: pl.numero, titolo: pl.titolo, data: pl.dataImport } : null });
       withItem = result.project; ok = result.ok;
       if (result.reason === 'linked') { alert(linkedFailMsg); closeModal(); return; }
       linkComputoItemId = computoItemId; linkDesc = existingItem.desc;
@@ -7931,13 +7978,13 @@ function RilievoPage({ projects, setProjects, listini, initialProjectId, orgId, 
     onUpdateProject({
       ...withItem,
       planimetrie: (withItem.planimetrie || []).map((p) => (p.id === plId
-        ? { ...p, markers: [...p.markers, { id: markerId, x: xPct, y: yPct, code: linkCode, computoItemId: linkComputoItemId, desc: linkDesc }] }
+        ? { ...p, markers: [...p.markers, { id: markerId, x: xPct, y: yPct, code: linkCode, computoItemId: linkComputoItemId, desc: linkDesc, ...(note ? { note } : {}) }] }
         : p)),
     });
     closeModal();
   };
 
-  const handleShapeNewConfirm = ({ source, code, computoItemId, heightMin, heightMax }) => {
+  const handleShapeNewConfirm = ({ source, code, computoItemId, heightMin, heightMax, note }) => {
     if (!planModal) return;
     const { plId, shapeType, points } = planModal;
     const pl = (project.planimetrie || []).find((p) => p.id === plId);
@@ -7956,7 +8003,7 @@ function RilievoPage({ projects, setProjects, listini, initialProjectId, orgId, 
     const shape = {
       id: Date.now() + Math.random(), type: shapeType, points, height, heightMin: heightMinOut, heightMax: heightMaxOut, baseLength,
       code: linkCode, computoItemId: linkComputoItemId, desc: linkDesc || (shapeType === 'area' ? 'Area misurata' : 'Lunghezza misurata'),
-      value, unit, color: nextDrawColor(pl),
+      value, unit, color: nextDrawColor(pl), ...(note ? { note } : {}),
     };
     onUpdateProject({
       ...project,
@@ -7966,7 +8013,7 @@ function RilievoPage({ projects, setProjects, listini, initialProjectId, orgId, 
     closeModal();
   };
 
-  const handleShapeEditConfirm = ({ source, code, computoItemId, heightMin, heightMax }) => {
+  const handleShapeEditConfirm = ({ source, code, computoItemId, heightMin, heightMax, note }) => {
     if (!planModal) return;
     const { plId, shapeId } = planModal;
     let linkCode = null, linkComputoItemId = null, linkDesc = null;
@@ -7988,10 +8035,12 @@ function RilievoPage({ projects, setProjects, listini, initialProjectId, orgId, 
             if (s.id !== shapeId) return s;
             const mpp = metersPerPixel(p);
             const { value, unit, height, heightMinOut, heightMaxOut, baseLength } = computeShapeValue(p, mpp, s.type, s.points, heightMin, heightMax);
-            return { ...s, code: linkCode, computoItemId: linkComputoItemId, desc: linkDesc || s.desc, value, unit, height, heightMin: heightMinOut, heightMax: heightMaxOut, baseLength };
+            return { ...s, code: linkCode, computoItemId: linkComputoItemId, desc: linkDesc || s.desc, value, unit, height, heightMin: heightMinOut, heightMax: heightMaxOut, baseLength, note: note || '' };
           }),
         };
       }),
+      // la nota modificata si aggiorna subito anche nelle righe del computo che vengono da questa forma
+      revisions: applyRilievoNoteToRevisions(project.revisions, shapeId, note || ''),
     });
     closeModal();
   };
@@ -8062,7 +8111,7 @@ function RilievoPage({ projects, setProjects, listini, initialProjectId, orgId, 
     } else if (planModal.kind === 'shape-edit') {
       const pl = (project.planimetrie || []).find((p) => p.id === planModal.plId);
       const shape = pl?.shapes.find((s) => s.id === planModal.shapeId);
-      if (shape) modalProps = { mode: shape.type, initialCode: shape.code, initialComputoItemId: shape.computoItemId || null, initialQty: '1', initialHeightMin: shape.heightMin, initialHeightMax: shape.heightMax };
+      if (shape) modalProps = { mode: shape.type, initialCode: shape.code, initialComputoItemId: shape.computoItemId || null, initialQty: '1', initialHeightMin: shape.heightMin, initialHeightMax: shape.heightMax, initialNote: shape.note || '' };
     }
   }
 
@@ -8369,7 +8418,9 @@ function RilievoPage({ projects, setProjects, listini, initialProjectId, orgId, 
                             {!previewShape.code && !previewShape.computoItemId && (
                               <p style={{ fontSize: 10.5, color: C.gray, margin: '2px 0 0' }}>Non ancora collegata a una voce.</p>
                             )}
+                            {previewShape.note && <p style={{ fontSize: 11.5, color: '#6F655F', fontStyle: 'italic', margin: '4px 0 0', whiteSpace: 'pre-wrap' }}>📝 {previewShape.note}</p>}
                             <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap', marginTop: 6 }}>
+                              <button style={act} onClick={() => setNoteEdit({ plId: pl.id, kind: 'shape', id: previewShape.id, text: previewShape.note || '' })}>📝 Nota</button>
                               <button style={act} onClick={() => { setShapePreview(null); openShapeLinkModal(pl.id, previewShape); }}>✏️ Voce</button>
                               <button style={act} onClick={() => startEditShape(pl, previewShape)}>✏️ Forma</button>
                               <button style={act} onClick={() => scrollToMeasureRow(pl.id, 'shape', previewShape.id)}>↓ Nell'elenco</button>
@@ -8379,7 +8430,9 @@ function RilievoPage({ projects, setProjects, listini, initialProjectId, orgId, 
                           <>
                             <p style={{ fontSize: 12, fontWeight: 700, color: C.black, margin: '2px 0 1px' }}>Punto n. {pl.markers.indexOf(previewMarker) + 1}</p>
                             <p style={{ fontSize: 12, color: C.darkGray, margin: 0 }}>{previewMarker.code ? `${previewMarker.code} — ` : ''}{previewMarker.desc}</p>
+                            {previewMarker.note && <p style={{ fontSize: 11.5, color: '#6F655F', fontStyle: 'italic', margin: '4px 0 0', whiteSpace: 'pre-wrap' }}>📝 {previewMarker.note}</p>}
                             <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap', marginTop: 6 }}>
+                              <button style={act} onClick={() => setNoteEdit({ plId: pl.id, kind: 'marker', id: previewMarker.id, text: previewMarker.note || '' })}>📝 Nota</button>
                               <button style={act} onClick={() => scrollToMeasureRow(pl.id, 'marker', previewMarker.id)}>↓ Nell'elenco</button>
                               <button style={{ ...act, color: C.maroon }} onClick={() => { if (confirm(`Rimuovere il punto n. ${pl.markers.indexOf(previewMarker) + 1}?`)) { setShapePreview(null); setSelMeasure(null); removePunto(pl.id, previewMarker.id); } }}>🗑 Rimuovi</button>
                             </div>
@@ -8524,7 +8577,11 @@ function RilievoPage({ projects, setProjects, listini, initialProjectId, orgId, 
                         <span style={{ width: 18, height: 18, borderRadius: 999, background: C.maroon, color: C.white, fontSize: 9, fontWeight: 700, display: 'inline-flex', alignItems: 'center', justifyContent: 'center', flexShrink: 0 }}>{pl.markers.indexOf(r.m) + 1}</span>
                         <span style={{ fontSize: 12, color: C.black, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>Punto n. {pl.markers.indexOf(r.m) + 1}{r.itemLabel ? ` — ${r.itemLabel}` : ''}</span>
                       </div>
-                      <button onClick={() => { if (confirm(`Rimuovere il punto n. ${pl.markers.indexOf(r.m) + 1}?`)) removePunto(pl.id, r.m.id); }} style={{ ...rowBtnStyle, color: C.maroon }}>🗑</button>
+                      <div style={{ display: 'flex', gap: 6, flexShrink: 0 }}>
+                        <button onClick={() => { setSelMeasure({ plId: pl.id, kind: 'marker', id: r.m.id }); setNoteEdit({ plId: pl.id, kind: 'marker', id: r.m.id, text: r.m.note || '' }); }} title="Aggiungi o modifica una nota su questo punto" style={rowBtnStyle}>📝 Nota</button>
+                        <button onClick={() => { if (confirm(`Rimuovere il punto n. ${pl.markers.indexOf(r.m) + 1}?`)) removePunto(pl.id, r.m.id); }} style={{ ...rowBtnStyle, color: C.maroon }}>🗑</button>
+                      </div>
+                      {r.m.note && <div style={{ flexBasis: '100%', fontSize: 11.5, color: '#6F655F', fontStyle: 'italic', padding: '0 0 2px 26px', whiteSpace: 'pre-wrap' }}>📝 {r.m.note}</div>}
                     </div>
                   ) : (() => { const s = r.s; return (
                     <div key={s.id} id={`ril-row-${pl.id}-shape-${s.id}`} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap', padding: '6px 6px 6px 18px', borderBottom: `1px solid ${C.paleGray}`, ...(isSel(pl.id, 'shape', s.id) ? { background: '#FFF4C7', boxShadow: `inset 4px 0 0 ${C.maroon}`, borderRadius: 6 } : {}) }}>
@@ -8535,6 +8592,7 @@ function RilievoPage({ projects, setProjects, listini, initialProjectId, orgId, 
                         </span>
                       </div>
                       <div style={{ display: 'flex', gap: 6, flexShrink: 0 }}>
+                        <button onClick={() => { setSelMeasure({ plId: pl.id, kind: 'shape', id: s.id }); setNoteEdit({ plId: pl.id, kind: 'shape', id: s.id, text: s.note || '' }); }} title="Aggiungi o modifica una nota su questa misura" style={rowBtnStyle}>📝 Nota</button>
                         <button onClick={() => { setSelMeasure({ plId: pl.id, kind: 'shape', id: s.id }); openShapeLinkModal(pl.id, s); }} style={rowBtnStyle}>✏️ Voce</button>
                         <button onClick={() => { selectMeasure(pl, 'shape', s.id, { showOnPlan: true }); startEditShape(pl, s); }} style={rowBtnStyle}>✏️ Forma</button>
                         <button onClick={() => duplicatePlanShape(pl.id, s)} title="Duplica questa misura per collegarla anche a un'altra voce di listino" style={rowBtnStyle}>⧉ Duplica</button>
@@ -8545,6 +8603,7 @@ function RilievoPage({ projects, setProjects, listini, initialProjectId, orgId, 
                         )}
                         <button onClick={() => removePlanShape(pl.id, s.id)} style={{ ...rowBtnStyle, color: C.maroon }}>🗑</button>
                       </div>
+                      {s.note && <div style={{ flexBasis: '100%', fontSize: 11.5, color: '#6F655F', fontStyle: 'italic', padding: '0 0 2px 30px', whiteSpace: 'pre-wrap' }}>📝 {s.note}</div>}
                     </div>
                   ); })())}
                     </div>
@@ -8560,6 +8619,21 @@ function RilievoPage({ projects, setProjects, listini, initialProjectId, orgId, 
 
       {computoTarget && (
         <RilievoComputiModal project={project} count={computoTarget.entries.length} bulk={computoTarget.bulk} onCancel={() => setComputoTarget(null)} onConfirm={confirmComputoTarget} />
+      )}
+      {noteEdit && createPortal(
+        <div onClick={() => setNoteEdit(null)} style={{ position: 'fixed', inset: 0, background: 'rgba(5,5,5,0.45)', display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 210, padding: 16, fontFamily: FONT }}>
+          <div onClick={(e) => e.stopPropagation()} style={{ background: C.white, borderRadius: 14, padding: 20, width: 440, maxWidth: '100%' }}>
+            <h2 style={{ fontSize: 17, margin: '0 0 4px', color: C.black }}>Nota sulla misura</h2>
+            <p style={{ fontSize: 12, color: C.gray, margin: '0 0 10px' }}>Compare nell'elenco delle misure e nella descrizione della riga del computo (anche in quella già inserita: le revisioni approvate restano invariate).</p>
+            <textarea autoFocus value={noteEdit.text} onChange={(e) => setNoteEdit((n) => ({ ...n, text: e.target.value }))} rows={4} placeholder="Es. parete con nicchia, misura presa in cantiere, escluso il vano porta…" style={{ width: '100%', boxSizing: 'border-box', fontSize: 13, padding: '9px 11px', borderRadius: 10, border: `1px solid ${C.paleGray}`, fontFamily: 'inherit', resize: 'vertical' }} />
+            <div style={{ display: 'flex', gap: 8, justifyContent: 'flex-end', marginTop: 12 }}>
+              {noteEdit.text && <button onClick={() => setNoteEdit((n) => ({ ...n, text: '' }))} style={{ ...rowBtnStyle, marginRight: 'auto' }}>Svuota</button>}
+              <button onClick={() => setNoteEdit(null)} style={rowBtnStyle}>Annulla</button>
+              <button onClick={saveMeasureNote} style={{ ...rowBtnStyle, background: C.maroon, color: C.white, border: 'none' }}>Salva nota</button>
+            </div>
+          </div>
+        </div>,
+        document.body,
       )}
       {planModal && modalProps && (
         <PlanLinkModal
