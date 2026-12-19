@@ -162,6 +162,7 @@ const daysBetweenISO = (a, b) => Math.round((new Date(`${b}T00:00:00`) - new Dat
 // planimetrico (row.rilievoRef = id della forma/punto) o della quantità che la voce aveva prima di essere
 // suddivisa in righe. Vale così com'è, qualunque sia la modalità di calcolo della voce.
 function computeMisurazioneRowValue(row, unitaCalcolo) {
+  if (row.tipo === 'pct') return 0; // le righe in percentuale si calcolano sulle altre righe (computeRowsValues)
   if (row.valore !== undefined && row.valore !== null && row.valore !== '') {
     const d = parseEuro(row.valore);
     return row.segno === '-' ? -d : d;
@@ -178,11 +179,35 @@ function computeMisurazioneRowValue(row, unitaCalcolo) {
   else return 0;
   return row.segno === '-' ? -v : v;
 }
+// Righe "in percentuale" (row.tipo === 'pct'): valgono pct% della somma di alcune righe della stessa voce
+// (row.pctRefs = chiavi delle righe scelte) oppure di tutte le altre righe (pctRefs vuoto). Le righe scelte
+// possono venire anche dalle planimetrie o da desearqCAD: si riconoscono dal loro riferimento (rilievoRef),
+// le righe scritte a mano da un id (rid). Le percentuali non si applicano ad altre percentuali.
+const misRowKey = (r) => (r?.rid ? `id:${r.rid}` : r?.rilievoRef != null ? `ref:${r.rilievoRef}` : null);
+const newMisRowId = () => `r${Date.now().toString(36)}${Math.random().toString(36).slice(2, 7)}`;
+function computeRowsValues(rows, unitaCalcolo) {
+  const list = rows || [];
+  const base = list.map((r) => computeMisurazioneRowValue(r, unitaCalcolo));
+  return list.map((r, i) => {
+    if (r.tipo !== 'pct') return base[i];
+    const refs = Array.isArray(r.pctRefs) && r.pctRefs.length ? new Set(r.pctRefs) : null;
+    const sum = list.reduce((n, x, j) => (x.tipo === 'pct' ? n : (!refs || refs.has(misRowKey(x)) ? n + base[j] : n)), 0);
+    const v = (sum * (parseEuro(r.pct) || 0)) / 100;
+    return r.segno === '-' ? -v : v;
+  });
+}
 function computeGruppoTotal(gruppo, unitaCalcolo) {
-  return (gruppo?.rows || []).reduce((sum, r) => sum + computeMisurazioneRowValue(r, unitaCalcolo), 0);
+  return computeRowsValues(gruppo?.rows || [], unitaCalcolo).reduce((sum, v) => sum + v, 0);
 }
 function computeVoceQtyTotal(misurazioni, unitaCalcolo) {
-  return (misurazioni || []).reduce((sum, g) => sum + computeGruppoTotal(g, unitaCalcolo), 0);
+  // tutte le righe insieme: una percentuale può riferirsi a righe di gruppi diversi
+  return computeRowsValues((misurazioni || []).flatMap((g) => g.rows || []), unitaCalcolo).reduce((sum, v) => sum + v, 0);
+}
+// Testo breve di una riga in percentuale ("10% di tutte le misure · Sfrido").
+function pctRowLabel(r, rows) {
+  const n = Array.isArray(r.pctRefs) ? r.pctRefs.filter((k) => (rows || []).some((x) => misRowKey(x) === k)).length : 0;
+  const di = !r.pctRefs || !r.pctRefs.length ? 'di tutte le misure' : `di ${n} ${n === 1 ? 'misura scelta' : 'misure scelte'}`;
+  return `${itNum(parseEuro(r.pct) || 0, 2).replace(/,00$/, '')}% ${di}${r.descr ? ` · ${r.descr}` : ''}`;
 }
 
 // Abbreviazione automatica di un nome (macrocategoria/sottocategoria) per generare il codice di una voce:
@@ -1763,8 +1788,11 @@ function VoceComputoModal({ macroName, categoriaName, sottoName, initialItem, pr
   const isLinked = unitaCalcolo === 'link';
   const linkSource = linkCandidates.find((c) => String(c.id) === linkSourceId) || null;
   const linkFactorNum = parseEuro(linkFactor) || 0;
-  const initialRows = initialItem ? (initialItem.misurazioni || []).flatMap((g) => g.rows || []) : [];
-  const [rows, setRows] = useState(initialRows.length ? initialRows : [emptyMisurazioneRow()]);
+  // Ogni riga senza riferimento riceve un id stabile, così una riga in percentuale la può indicare.
+  const initialRows = (initialItem ? (initialItem.misurazioni || []).flatMap((g) => g.rows || []) : []).map((r) => (misRowKey(r) ? r : { ...r, rid: newMisRowId() }));
+  const [rows, setRows] = useState(initialRows.length ? initialRows : [{ ...emptyMisurazioneRow(), rid: newMisRowId() }]);
+  const [pctPickIdx, setPctPickIdx] = useState(null); // riga in percentuale di cui si stanno scegliendo le misure
+  const rowValues = computeRowsValues(rows, unitaCalcolo);
   const [manualQty, setManualQty] = useState(initialItem && !initialItem.unitaCalcolo ? (initialItem.qty || '') : '');
   const [mergeIntoId, setMergeIntoId] = useState('');
   const [note, setNote] = useState(initialItem?.note || prefill?.note || '');
@@ -1781,8 +1809,11 @@ function VoceComputoModal({ macroName, categoriaName, sottoName, initialItem, pr
     if (!srcRows.length) { alert('La voce scelta non ha righe di misurazione (la sua quantità è inserita a mano): usa piuttosto "Collegata a un\'altra voce".'); return; }
     if (src.unitaCalcolo) setUnitaCalcolo(src.unitaCalcolo); else if (!unitaCalcolo || isLinked) setUnitaCalcolo('mq');
     setRows((rs) => {
-      const keep = rs.filter((r) => r.lung || r.larg || r.hPeso || (r.parUg && r.parUg !== '1'));
-      return [...keep, ...srcRows.map((r) => ({ ...r }))];
+      const keep = rs.filter((r) => r.lung || r.larg || r.hPeso || (r.parUg && r.parUg !== '1') || r.tipo === 'pct' || (r.valore != null && r.valore !== ''));
+      // nuovi id alle righe copiate (e percentuali che le indicano aggiornate di conseguenza)
+      const remap = {};
+      const copied = srcRows.map((r) => { if (r.rid) { const nid = newMisRowId(); remap[`id:${r.rid}`] = `id:${nid}`; return { ...r, rid: nid }; } return misRowKey(r) ? { ...r } : { ...r, rid: newMisRowId() }; });
+      return [...keep, ...copied.map((r) => (r.tipo === 'pct' && Array.isArray(r.pctRefs) ? { ...r, pctRefs: r.pctRefs.map((k) => remap[k] || k) } : r))];
     });
   };
   const mergeTarget = mergeIntoId ? mergeCandidates.find((c) => String(c.id) === mergeIntoId) : null;
@@ -1790,7 +1821,19 @@ function VoceComputoModal({ macroName, categoriaName, sottoName, initialItem, pr
   const updateRow = (idx, field, value) => {
     setRows((rs) => rs.map((r, i) => (i === idx ? { ...r, [field]: value } : r)));
   };
-  const addRow = () => setRows((rs) => [...rs, emptyMisurazioneRow()]);
+  const addRow = () => setRows((rs) => [...rs, { ...emptyMisurazioneRow(), rid: newMisRowId() }]);
+  const addPctRow = () => setRows((rs) => [...rs, { tipo: 'pct', segno: '+', pct: '10', pctRefs: [], descr: '', rid: newMisRowId() }]);
+  const togglePctRef = (idx, key) => setRows((rs) => rs.map((r, i) => {
+    if (i !== idx) return r;
+    const cur = new Set(r.pctRefs || []);
+    if (cur.has(key)) cur.delete(key); else cur.add(key);
+    return { ...r, pctRefs: [...cur] };
+  }));
+  const misRowShortLabel = (r, i) => {
+    if (r.valore != null && r.valore !== '') return `${r.rilievoRef != null ? '📐 ' : ''}${r.descr || 'Valore diretto'}`;
+    const parts = [r.parUg, r.lung, r.larg, r.hPeso].filter((x) => x !== '' && x != null);
+    return `Riga ${i + 1}${parts.length ? `: ${parts.join(' × ')}` : ''}${r.descr ? ` · ${r.descr}` : ''}`;
+  };
   const removeRow = (idx) => setRows((rs) => (rs.length > 1 ? rs.filter((_, i) => i !== idx) : rs));
 
   const colStyle = (active) => ({ width: '100%', fontSize: 12, padding: '5px 6px', borderRadius: 6, border: `1px solid ${C.paleGray}`, textAlign: 'right', background: active ? C.white : '#F2EEE6', color: active ? C.black : C.gray });
@@ -1885,7 +1928,55 @@ function VoceComputoModal({ macroName, categoriaName, sottoName, initialItem, pr
                   </tr>
                 </thead>
                 <tbody>
-                  {rows.map((r, idx) => (r.valore != null && r.valore !== '') ? (
+                  {rows.map((r, idx) => r.tipo === 'pct' ? (
+                    <React.Fragment key={idx}>
+                    <tr style={{ background: '#F3F0FA' }}>
+                      <td style={{ padding: '3px 4px' }}>
+                        <select value={r.segno} onChange={(e) => updateRow(idx, 'segno', e.target.value)} style={{ fontSize: 12, padding: '5px 4px', borderRadius: 6, border: `1px solid ${C.paleGray}` }}>
+                          <option value="+">+ somma</option>
+                          <option value="-">− si detrae</option>
+                        </select>
+                      </td>
+                      <td colSpan={4} style={{ padding: '3px 4px' }}>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                          <input value={r.pct} onChange={(e) => updateRow(idx, 'pct', e.target.value)} title="Percentuale" style={{ ...colStyle(true), width: 60 }} />
+                          <span style={{ fontSize: 12, fontWeight: 700 }}>%</span>
+                          <button type="button" onClick={() => setPctPickIdx(pctPickIdx === idx ? null : idx)} style={{ ...rowBtnStyle, fontSize: 11.5, padding: '4px 9px' }}>
+                            {!r.pctRefs || !r.pctRefs.length ? 'di tutte le misure' : (() => { const n = r.pctRefs.filter((k) => rows.some((x) => misRowKey(x) === k)).length; return `di ${n} ${n === 1 ? 'misura scelta' : 'misure scelte'}`; })()} ▾
+                          </button>
+                          <input value={r.descr || ''} onChange={(e) => updateRow(idx, 'descr', e.target.value)} placeholder="Descrizione (es. sfrido, maggiorazione)" style={{ flex: 1, minWidth: 120, fontSize: 12, padding: '5px 6px', borderRadius: 6, border: `1px solid ${C.paleGray}` }} />
+                        </div>
+                      </td>
+                      <td style={{ padding: '3px 4px', textAlign: 'right', fontWeight: 700 }}>{itNum(rowValues[idx] || 0, 2)}</td>
+                      <td style={{ padding: '3px 4px' }}><button onClick={() => removeRow(idx)} style={iconBtn}>🗑</button></td>
+                    </tr>
+                    {pctPickIdx === idx && (
+                      <tr style={{ background: '#F8F6FC' }}>
+                        <td></td>
+                        <td colSpan={6} style={{ padding: '6px 4px 10px' }}>
+                          <div style={{ fontSize: 11.5, color: C.midGray, marginBottom: 4 }}>La percentuale si calcola sulla somma delle misure spuntate. Nessuna spuntata = tutte le misure (escluse le altre percentuali).</div>
+                          {rows.map((x, j) => {
+                            if (x.tipo === 'pct') return null;
+                            const k = misRowKey(x);
+                            if (!k) return null;
+                            const on = (r.pctRefs || []).includes(k);
+                            return (
+                              <label key={j} style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '3px 0', cursor: 'pointer', fontSize: 12 }}>
+                                <input type="checkbox" checked={on} onChange={() => togglePctRef(idx, k)} />
+                                <span style={{ flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{misRowShortLabel(x, j)}</span>
+                                <span style={{ fontWeight: 700 }}>{itNum(rowValues[j] || 0, 2)}</span>
+                              </label>
+                            );
+                          })}
+                          <div style={{ display: 'flex', gap: 8, marginTop: 6 }}>
+                            <button type="button" onClick={() => updateRow(idx, 'pctRefs', [])} style={{ ...rowBtnStyle, fontSize: 11 }}>Tutte le misure</button>
+                            <button type="button" onClick={() => setPctPickIdx(null)} style={{ ...rowBtnStyle, fontSize: 11 }}>Fatto</button>
+                          </div>
+                        </td>
+                      </tr>
+                    )}
+                    </React.Fragment>
+                  ) : (r.valore != null && r.valore !== '') ? (
                     <tr key={idx} style={{ background: '#FAF8F4' }}>
                       <td style={{ padding: '3px 4px' }}>
                         <select value={r.segno} onChange={(e) => updateRow(idx, 'segno', e.target.value)} style={{ fontSize: 12, padding: '5px 4px', borderRadius: 6, border: `1px solid ${C.paleGray}` }}>
@@ -1918,6 +2009,7 @@ function VoceComputoModal({ macroName, categoriaName, sottoName, initialItem, pr
             </div>
             <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap', marginTop: 8 }}>
               <button onClick={addRow} style={rowBtnStyle}>+ Riga di misurazione</button>
+              <button onClick={addPctRow} title="Una riga che vale una percentuale di alcune misure, o di tutte (anche quelle che arrivano dalle planimetrie o dai disegni)" style={rowBtnStyle}>+ Riga in percentuale</button>
               {linkCandidates.some((c) => (c.misurazioni || []).length > 0) && (
                 <select value="" onChange={(e) => { const src = linkCandidates.find((c) => String(c.id) === e.target.value); if (src) copyRowsFrom(src); }} style={{ fontSize: 11.5, padding: '5px 8px', borderRadius: 999, border: `1px solid ${C.paleGray}`, background: C.white, maxWidth: 320 }}>
                   <option value="">⇩ Importa le misurazioni da un'altra voce…</option>
@@ -6077,7 +6169,13 @@ function ProjectDetailPage({ project, onBack, onUpdateProject, listini, onUpdate
                                                     </tr>
                                                   </thead>
                                                   <tbody>
-                                                    {detailRows.map((r, ri) => (r.valore != null && r.valore !== '') ? (
+                                                    {(() => { const vals = computeRowsValues(detailRows, it.unitaCalcolo); return detailRows.map((r, ri) => r.tipo === 'pct' ? (
+                                                      <tr key={ri} style={{ borderTop: `1px solid ${C.paleGray}`, background: '#F6F4FB' }}>
+                                                        <td style={{ padding: '3px 6px', textAlign: 'left' }}>{r.segno === '-' ? '− si detrae' : '+ somma'}</td>
+                                                        <td colSpan={4} style={{ padding: '3px 6px', textAlign: 'left', color: C.midGray }}>％ {pctRowLabel(r, detailRows)}</td>
+                                                        <td style={{ padding: '3px 6px', textAlign: 'right', fontWeight: 700 }}>{itNum(vals[ri] || 0, 2)}</td>
+                                                      </tr>
+                                                    ) : (r.valore != null && r.valore !== '') ? (
                                                       <tr key={ri} style={{ borderTop: `1px solid ${C.paleGray}` }}>
                                                         <td style={{ padding: '3px 6px', textAlign: 'left' }}>{r.segno === '-' ? '− si detrae' : '+ somma'}</td>
                                                         <td colSpan={4} style={{ padding: '3px 6px', textAlign: 'left', color: r.cadOrphan ? '#c92a2a' : C.midGray, background: r.cadOrphan ? '#fff1f1' : undefined }}>{r.cadOrphan ? '⚠ NON PIÙ NEL DISEGNO · ' : (r.rilievoRef != null ? '📐 ' : '')}{r.descr || 'Valore diretto'}</td>
@@ -6092,7 +6190,7 @@ function ProjectDetailPage({ project, onBack, onUpdateProject, listini, onUpdate
                                                         <td style={{ padding: '3px 6px', textAlign: 'right' }}>{r.hPeso || '—'}</td>
                                                         <td style={{ padding: '3px 6px', textAlign: 'right', fontWeight: 700 }}>{itNum(computeMisurazioneRowValue(r, it.unitaCalcolo), 2)}</td>
                                                       </tr>
-                                                    ))}
+                                                    )); })()}
                                                   </tbody>
                                                 </table>
                                               </div>
@@ -7130,7 +7228,7 @@ function applyRilievoToRevisions(project, entries, revisionIdx, opts = {}) {
         if (!it.unitaCalcolo) rows = parseEuro(it.qty) && !opts.replaceManual ? [{ segno: '+', parUg: '', lung: '', larg: '', hPeso: '', valore: fmt(parseEuro(it.qty)), descr: 'Quantità già presente (inserita a mano)' }] : [];
         if (opts.replaceManual) {
           const before = rows.length;
-          rows = rows.filter((r) => r.rilievoRef != null);
+          rows = rows.filter((r) => r.rilievoRef != null || r.tipo === 'pct');
           manualRemoved += before - rows.length;
         }
         rows = rows.some((r) => r.rilievoRef === e.ref)
