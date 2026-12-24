@@ -303,6 +303,39 @@ function getSectionVat(revision, sectionName) {
   const base = getVatInfo(revision);
   return { rate: base.rate, label: sv?.label && String(sv.label).trim() ? sv.label : base.label };
 }
+// Aliquote IVA da riprendere in una revisione: per ogni sezione senza IVA impostata, quella impostata per la
+// stessa sezione nella revisione di partenza (preferId) o, se lì manca, nella revisione precedente più recente
+// che ce l'ha. Restituisce solo le sezioni in cui l'aliquota cambierebbe rispetto a quella usata ora.
+function inheritedSectionVat(rev, revisions, preferId) {
+  if (!rev) return {};
+  const own = rev.sectionVat || {};
+  const hasOwn = (sv) => sv && sv.rate !== undefined && sv.rate !== null && sv.rate !== '';
+  const others = (revisions || []).filter((r) => r && r !== rev && r.sectionVat);
+  const pref = preferId != null ? others.filter((r) => String(r.id) === String(preferId)) : [];
+  const order = [...pref, ...[...others].reverse().filter((r) => !pref.includes(r))];
+  const out = {};
+  buildComputoGroups(rev).forEach((g) => {
+    if (hasOwn(own[g.name])) return;
+    const src = order.find((r) => hasOwn(r.sectionVat[g.name]));
+    if (!src) return;
+    const sv = src.sectionVat[g.name];
+    const rate = Number(sv.rate) || 0;
+    const label = sv.label && String(sv.label).trim() ? sv.label : null;
+    const cur = getSectionVat(rev, g.name);
+    if (cur.rate === rate && cur.label === (label || `IVA ${rate}%`)) return;
+    out[g.name] = { rate, label, from: src.customName || src.label };
+  });
+  return out;
+}
+const withInheritedSectionVat = (rev, revisions, preferId) => {
+  const inh = inheritedSectionVat(rev, revisions, preferId);
+  const keys = Object.keys(inh);
+  if (!keys.length) return rev;
+  const sectionVat = { ...(rev.sectionVat || {}) };
+  keys.forEach((k) => { sectionVat[k] = { rate: inh[k].rate, label: inh[k].label }; });
+  return { ...rev, sectionVat };
+};
+
 function computeEconomics(revision) {
   const discounts = revision?.sectionDiscounts || {};
   const sections = buildComputoGroups(revision).map((g) => {
@@ -5350,7 +5383,9 @@ function ProjectDetailPage({ project, onBack, onUpdateProject, listini, onUpdate
       items: newItems, total, totalCliente,
       offerta: { id: offerta.id, impresa: offerta.impresa_nome, totale: Number(offerta.totale) || 0, prezziCliente: clienteMode === 'ricarico' ? `+${Number(ricarico) || 0}%` : 'prezzi impresa' },
     };
-    onUpdateProject({ ...project, revisions: [...baseRevisions, newRev], value: total });
+    // L'IVA per sezione resta quella impostata: se la revisione di partenza non l'aveva, si riprende dalle precedenti.
+    const finalRev = withInheritedSectionVat(newRev, baseRevisions, source.id);
+    onUpdateProject({ ...project, revisions: [...baseRevisions, finalRev], value: total });
     setSelectedRevisionId(newRev.id);
     return newRev.id;
   };
@@ -5358,7 +5393,12 @@ function ProjectDetailPage({ project, onBack, onUpdateProject, listini, onUpdate
   const saveNewVersion = () => {
     const total = formatEuro(sumImpresa(realItems));
     const totalCliente = formatEuro(sumCliente(realItems));
-    const newRev = { id: Date.now(), label: `Revisione ${revisions.length + 1}`, customName: null, dateCreated: nowLabel(), dateModified: nowLabel(), status: STATUS_OPTIONS[0], items: structuredClone(items), extraSections: structuredClone(extraSections), total, totalCliente };
+    // Copia completa della revisione aperta: oltre a voci e sezioni anche IVA e sconti per sezione, voci
+    // aggiuntive, note, parti e ordinamenti (prima si copiavano solo le voci e l'IVA tornava al 22%).
+    const src = selectedRevision ? structuredClone(selectedRevision) : {};
+    delete src.offerta;
+    const baseRev = { ...src, id: Date.now(), label: `Revisione ${revisions.length + 1}`, customName: null, dateCreated: nowLabel(), dateModified: nowLabel(), createdBy: myBookmarkName, modifiedBy: myBookmarkName, status: STATUS_OPTIONS[0], items: structuredClone(items), extraSections: structuredClone(extraSections), total, totalCliente, ...(selectedRevision ? { forkedFrom: selectedRevision.id } : {}) };
+    const newRev = withInheritedSectionVat(baseRev, revisions, selectedRevision?.id);
     onUpdateProject({ ...project, revisions: [...revisions, newRev], value: total });
     setSelectedRevisionId(newRev.id);
   };
@@ -5649,6 +5689,29 @@ function ProjectDetailPage({ project, onBack, onUpdateProject, listini, onUpdate
               </div>
             </div>
           )}
+
+          {selectedRevision && isRevisionEditable(selectedRevision) && (() => {
+            const inh = inheritedSectionVat(selectedRevision, revisions);
+            const names = Object.keys(inh);
+            if (!names.length) return null;
+            const applica = (riprendi) => applyRevisionChange((rev) => {
+              const sv = { ...(rev.sectionVat || {}) };
+              names.forEach((n) => { sv[n] = riprendi ? { rate: inh[n].rate, label: inh[n].label } : { rate: getSectionVat(rev, n).rate, label: null }; });
+              return { sectionVat: sv };
+            });
+            return (
+              <div style={{ marginBottom: 14, padding: '12px 16px', borderRadius: 12, background: '#FFF6E0', border: '1px solid #E8C56A', fontSize: 14, lineHeight: 1.5 }}>
+                <strong>IVA da controllare:</strong> in questo computo {names.length === 1 ? 'una sezione non ha' : `${names.length} sezioni non hanno`} un'IVA impostata e {names.length === 1 ? 'usa' : 'usano'} l'aliquota predefinita, mentre nelle revisioni precedenti era impostata:
+                <ul style={{ margin: '6px 0 8px 18px', padding: 0 }}>
+                  {names.map((n) => <li key={n}>{n}: ora {getSectionVat(selectedRevision, n).rate}% → prima {inh[n].label || `${inh[n].rate}%`} <span style={{ color: C.gray }}>({inh[n].from})</span></li>)}
+                </ul>
+                <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                  <button onClick={() => applica(true)} style={{ ...tbBtn(true), fontSize: 13 }}>Riprendi l'IVA di prima</button>
+                  <button onClick={() => applica(false)} style={{ ...tbBtn(), fontSize: 13 }}>Lascia com'è ora</button>
+                </div>
+              </div>
+            );
+          })()}
 
           {/* Barra azioni del computo, divisa per categorie: versioni, esportazioni (menu PDF / Excel con tutte le
               varianti) e richieste di offerta alle imprese. */}
@@ -7529,7 +7592,412 @@ function PlanLinkModal({ mode, listino, computoItems, initialCode, initialComput
 // (zoom/pan) per lavorare sui dettagli; le voci di listino si scelgono da un menu a tendina con ricerca
 // invece di scrivere il codice a mano, e le aree/lunghezze già disegnate si possono ricollegare a un'altra
 // voce o modificare trascinando i punti già tracciati.
-function RilievoPage({ projects, setProjects, listini, initialProjectId, orgId, renderComputo }) {
+// =================== Computo di massima guidato (dal Rilievo planimetrico) ===================
+// Le stanze si disegnano sulla planimetria con lo strumento "⌂ Stanza" (pl.stanze = [{ id, nome, tipo, points }],
+// separate dalle misure: non finiscono nel computo da sole). La finestra "Computo di massima" fa poche domande
+// sugli interventi; ogni risposta diventa una "regola" con alcune misure già calcolate (m² delle stanze scelte,
+// perimetri × altezza, numero di bagni…). Per ogni regola si scelgono le voci del listino: la prima volta Quant
+// le propone per parole chiave e unità di misura, poi ricorda le scelte nel listino (listino.massimaMemo[regola] =
+// [{ uid, code, m }]) e le volte dopo le trova già spuntate. Alla fine crea una revisione "Preliminare di massima"
+// in attesa di approvazione; le risposte restano salvate sulla planimetria (pl.massima) per poterla rifare.
+const STANZA_TIPI = { Soggiorno: '#2B6CB0', Cucina: '#B7791F', Camera: '#2F855A', Bagno: '#6B46C1', Disimpegno: '#718096', Altro: '#A0522D' };
+function stanzaMisure(pl, mpp, st) {
+  if (!mpp || !st?.points?.length) return { mq: 0, per: 0 };
+  const mq = polygonAreaM2(pl, mpp, st.points);
+  const per = polylineLengthM(pl, mpp, [...st.points, st.points[0]]);
+  return { mq: Math.round(mq * 100) / 100, per: Math.round(per * 100) / 100 };
+}
+const massimaUnit = (u) => {
+  const s = String(u || '').toLowerCase().replace(/\s+/g, '');
+  if (/^(m²|m2|mq|metriquadri)/.test(s)) return 'm²';
+  if (/^(m³|m3|mc)/.test(s)) return 'm³';
+  if (/^(ml|m|metrilineari|mlin)$/.test(s)) return 'ml';
+  if (/corpo/.test(s)) return 'corpo';
+  if (/^(cad|cadauno|cadauna|nr|n|n\.|pz|pezzi|num)/.test(s)) return 'cad';
+  return s;
+};
+const massimaUnitOk = (voceUnit, measureUnit) => {
+  const v = massimaUnit(voceUnit);
+  if (v === measureUnit) return true;
+  return (v === 'corpo' || v === 'cad') && (measureUnit === 'corpo' || measureUnit === 'cad');
+};
+const mFmt = (n) => (Math.round((Number(n) || 0) * 100) / 100).toLocaleString('it-IT', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+function massimaDefaults(rooms, tipo = 'completa') {
+  const bagni = rooms.filter((r) => r.tipo === 'Bagno').map((r) => r.id);
+  const pav = {};
+  rooms.forEach((r) => { pav[r.id] = tipo === 'finiture' ? 'no' : (r.tipo === 'Bagno' || r.tipo === 'Cucina' ? 'ceramica' : 'legno'); });
+  return {
+    tipoInt: tipo, h: 2.7, hRiv: 2.2,
+    demPav: tipo === 'finiture' ? [] : rooms.map((r) => r.id), pav,
+    tramDem: 0, tramNew: 0,
+    elettrico: tipo === 'finiture' ? 'no' : tipo === 'parziale' ? 'adeguamento' : 'completo',
+    bagni: tipo === 'finiture' ? [] : bagni,
+    cucina: tipo !== 'finiture' && rooms.some((r) => r.tipo === 'Cucina'),
+    finestre: 0, porte: 0, tinte: true, clima: 0,
+  };
+}
+// Regole = risposte alle domande, ognuna con le misure che può dare alle voci del listino.
+function massimaRules(ans, rooms) {
+  const h = Number(ans.h) || 2.7;
+  const hRiv = Number(ans.hRiv) || 2.2;
+  const byId = (id) => rooms.find((r) => r.id === id);
+  const pick = (ids) => (ids || []).map(byId).filter(Boolean);
+  const sumK = (rs, k) => rs.reduce((a, r) => a + (r[k] || 0), 0);
+  const roomRows = (rs, k, f, lbl) => rs.map((r) => ({ descr: `${r.nome} · ${lbl(r)}`, value: f ? f(r) : r[k] }));
+  const uno = { k: 'uno', label: '1 a corpo', unit: 'corpo', value: 1, rows: [{ descr: 'A corpo', value: 1 }] };
+  const mqM = (rs, label = 'superficie') => ({ k: 'mq', label: `${label} (${mFmt(sumK(rs, 'mq'))} m²)`, unit: 'm²', value: sumK(rs, 'mq'), rows: roomRows(rs, 'mq', null, (r) => `${mFmt(r.mq)} m²`) });
+  const perM = (rs, label = 'perimetro') => ({ k: 'per', label: `${label} (${mFmt(sumK(rs, 'per'))} ml)`, unit: 'ml', value: sumK(rs, 'per'), rows: roomRows(rs, 'per', null, (r) => `perimetro ${mFmt(r.per)} ml`) });
+  const sfridoM = (rs) => ({ k: 'mq8', label: `superficie + 8% sfrido (${mFmt(sumK(rs, 'mq') * 1.08)} m²)`, unit: 'm²', value: sumK(rs, 'mq') * 1.08, rows: roomRows(rs, 'mq', (r) => r.mq * 1.08, (r) => `${mFmt(r.mq)} m² + 8% sfrido`) });
+  const nM = (n, label, k = 'n') => ({ k, label: `${label} (${n})`, unit: 'cad', value: n, rows: [{ descr: label, value: n }] });
+  const all = rooms;
+  const R = [];
+  R.push({ key: 'cantiere', q: 'Cantiere', a: { completa: 'Ristrutturazione completa', parziale: 'Ristrutturazione parziale', finiture: 'Solo finiture' }[ans.tipoInt] || '', measures: [uno, mqM(all, 'superficie totale')], kw: ['allestimento', 'cantiere', 'pulizia+finale', 'oneri+sicurezza', 'smaltimento', 'macerie', 'trasporto+discarica'] });
+  const dem = pick(ans.demPav);
+  if (dem.length) R.push({ key: 'demPav', q: 'Demolizione pavimenti', a: `${dem.length} ${dem.length === 1 ? 'stanza' : 'stanze'}`, det: dem.map((r) => r.nome).join(', '), measures: [mqM(dem), perM(dem, 'perimetro (battiscopa)'), uno], kw: ['rimozion+pavimen', 'demoli+pavimen', 'demoli+sottofond', 'rimozion+sottofond', 'rimozion+massett', 'demoli+massett', 'rimozion+battiscopa'] });
+  if (Number(ans.tramDem) > 0) { const ml = Number(ans.tramDem); R.push({ key: 'tramDem', q: 'Pareti da demolire', a: `${mFmt(ml)} ml`, measures: [{ k: 'mq', label: `pareti ${mFmt(ml)} ml × h ${mFmt(h)} (${mFmt(ml * h)} m²)`, unit: 'm²', value: ml * h, rows: [{ descr: `Pareti da demolire · ${mFmt(ml)} ml × h ${mFmt(h)}`, value: ml * h }] }, { k: 'ml', label: `${mFmt(ml)} ml`, unit: 'ml', value: ml, rows: [{ descr: 'Pareti da demolire', value: ml }] }, uno], kw: ['demoli+tramez', 'demoli+parete', 'demoli+pareti', 'demoli+muratur', 'rimozion+tramez'] }); }
+  if (Number(ans.tramNew) > 0) { const ml = Number(ans.tramNew); R.push({ key: 'tramNew', q: 'Pareti nuove', a: `${mFmt(ml)} ml`, measures: [{ k: 'mq', label: `pareti ${mFmt(ml)} ml × h ${mFmt(h)} (${mFmt(ml * h)} m²)`, unit: 'm²', value: ml * h, rows: [{ descr: `Pareti nuove · ${mFmt(ml)} ml × h ${mFmt(h)}`, value: ml * h }] }, { k: 'ml', label: `${mFmt(ml)} ml`, unit: 'ml', value: ml, rows: [{ descr: 'Pareti nuove', value: ml }] }, uno], kw: ['tramez', 'cartongess', 'parete', 'forati', 'muratur', '-demoli', '-rimozion'] }); }
+  const nuovi = all.filter((r) => ans.pav?.[r.id] && ans.pav[r.id] !== 'no');
+  if (nuovi.length) R.push({ key: 'massetti', q: 'Sottofondi dei nuovi pavimenti', a: `${mFmt(sumK(nuovi, 'mq'))} m²`, det: nuovi.map((r) => r.nome).join(', '), measures: [mqM(nuovi), uno], kw: ['massett', 'sottofond', 'autolivell', '-demoli', '-rimozion'] });
+  const legno = all.filter((r) => ans.pav?.[r.id] === 'legno');
+  if (legno.length) R.push({ key: 'pavLegno', q: 'Pavimenti in legno', a: `${mFmt(sumK(legno, 'mq'))} m²`, det: legno.map((r) => r.nome).join(', '), measures: [mqM(legno), sfridoM(legno), perM(legno, 'perimetro (battiscopa)'), uno], kw: ['parquet', 'legno+pavimen', 'listoni', 'prefinito', 'battiscopa', '-demoli', '-rimozion'] });
+  const cer = all.filter((r) => ans.pav?.[r.id] === 'ceramica');
+  if (cer.length) R.push({ key: 'pavCeramica', q: 'Pavimenti in gres / ceramica', a: `${mFmt(sumK(cer, 'mq'))} m²`, det: cer.map((r) => r.nome).join(', '), measures: [mqM(cer), sfridoM(cer), perM(cer, 'perimetro (battiscopa)'), uno], kw: ['gres', 'ceramic', 'piastrell', 'posa+pavimen', '-demoli', '-rimozion', '-rivestim'] });
+  if (ans.elettrico === 'completo') R.push({ key: 'elCompleto', q: 'Impianto elettrico', a: 'Da rifare completamente', measures: [mqM(all, 'superficie totale'), nM(all.length, 'numero di stanze'), uno], kw: ['impianto+elettric', 'quadro+elettric', 'punto luce', 'punti luce', 'prese', 'elettric'] });
+  if (ans.elettrico === 'adeguamento') R.push({ key: 'elAdeguamento', q: 'Impianto elettrico', a: 'Adeguamento', measures: [nM(all.length * 2, 'punti (2 per stanza)', 'punti'), nM(all.length, 'numero di stanze'), uno], kw: ['punto luce', 'punti luce', 'presa', 'adeguament+elettric', 'certificaz', 'dichiarazione+conformit'] });
+  const bg = pick(ans.bagni);
+  if (bg.length) R.push({ key: 'bagni', q: 'Bagni da rifare', a: `${bg.length} ${bg.length === 1 ? 'bagno' : 'bagni'}`, det: bg.map((r) => r.nome).join(', '),
+    measures: [
+      { k: 'riv', label: `rivestimenti: perimetro × h ${mFmt(hRiv)} (${mFmt(sumK(bg, 'per') * hRiv)} m²)`, unit: 'm²', value: sumK(bg, 'per') * hRiv, rows: roomRows(bg, 'per', (r) => r.per * hRiv, (r) => `perimetro ${mFmt(r.per)} ml × h ${mFmt(hRiv)}`) },
+      mqM(bg, 'pavimento bagni'), nM(bg.length, 'numero di bagni', 'nb'), nM(bg.length * 4, 'sanitari (4 per bagno)', 'san'), uno],
+    kw: ['bagno', 'sanitar', 'rivestim', 'piatto doccia', 'vaso', 'lavabo', 'bidet', 'idrico', 'scarich', '-cucina'] });
+  if (ans.cucina) R.push({ key: 'cucina', q: 'Cucina', a: 'Si spostano gli attacchi', measures: [nM(1, 'attacchi cucina'), uno], kw: ['cucina', 'attacch', 'scarico+cucina', 'lavello', '-bagno'] });
+  if (Number(ans.finestre) > 0) R.push({ key: 'finestre', q: 'Finestre da sostituire', a: `${ans.finestre}`, measures: [nM(Number(ans.finestre), 'finestre'), uno], kw: ['finestr', 'serrament', 'infiss', 'portafinestr', '-porta interna', '-porte interne'] });
+  if (Number(ans.porte) > 0) R.push({ key: 'porte', q: 'Porte interne', a: `${ans.porte}`, measures: [nM(Number(ans.porte), 'porte interne'), uno], kw: ['porta interna', 'porte interne', 'porta+tamburat', 'porta scorrevole', 'controtelai', 'porta', '-finestr'] });
+  if (ans.tinte) {
+    const par = all.reduce((a, r) => a + r.per * h, 0); const sof = sumK(all, 'mq');
+    R.push({ key: 'tinte', q: 'Tinteggiatura', a: 'Tutte le stanze', measures: [
+      { k: 'ps', label: `pareti + soffitti (${mFmt(par + sof)} m²)`, unit: 'm²', value: par + sof, rows: all.map((r) => ({ descr: `${r.nome} · pareti ${mFmt(r.per)} × h ${mFmt(h)} + soffitto ${mFmt(r.mq)}`, value: r.per * h + r.mq })) },
+      { k: 'par', label: `solo pareti (${mFmt(par)} m²)`, unit: 'm²', value: par, rows: all.map((r) => ({ descr: `${r.nome} · pareti ${mFmt(r.per)} × h ${mFmt(h)}`, value: r.per * h })) },
+      mqM(all, 'solo soffitti'), uno], kw: ['tinteggiat', 'pittur', 'idropittur', 'rasatur', 'stuccatur'] });
+  }
+  if (Number(ans.clima) > 0) R.push({ key: 'clima', q: 'Climatizzazione', a: `${ans.clima} split`, measures: [nM(Number(ans.clima), 'split'), uno], kw: ['climatizz', 'split', 'condizionat', 'pompa di calore', 'unità esterna', 'unita esterna'] });
+  return R;
+}
+const massimaNorm = (s) => String(s || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+function massimaScore(voce, kw) {
+  const d = massimaNorm(`${voce.desc} ${voce.categoria || ''} ${voce.sottocategoria || ''}`);
+  let s = 0;
+  kw.forEach((k) => {
+    if (k.startsWith('-')) { if (d.includes(massimaNorm(k.slice(1)))) s -= 3; return; }
+    if (k.split('+').every((p) => d.includes(massimaNorm(p)))) s += k.includes('+') ? 2 : 1;
+  });
+  return s;
+}
+const massimaVKey = (v) => String(v.uid || v.code);
+// Parole che fanno preferire una misura a un'altra con la stessa unità (es. "sanitari" → 4 per bagno).
+const MASSIMA_MEASURE_KW = { san: ['sanitar', 'vaso', 'lavabo', 'bidet', 'wc'], riv: ['rivestim', 'piastrell+paret'], per: ['battiscopa', 'zoccolino'], mq8: ['fornitura'], par: ['rasatur', 'stuccatur'], punti: ['punto', 'punti', 'presa', 'prese'], nb: ['impianto', 'bagno completo'] };
+function massimaDefaultMeasure(rule, voce) {
+  const kwHit = rule.measures.find((x) => x.k !== 'uno' && massimaUnitOk(voce.unit, x.unit) && MASSIMA_MEASURE_KW[x.k] && massimaScore(voce, MASSIMA_MEASURE_KW[x.k]) > 0);
+  if (kwHit) return kwHit.k;
+  const m = rule.measures.find((x) => x.k !== 'uno' && massimaUnitOk(voce.unit, x.unit)) || rule.measures.find((x) => massimaUnitOk(voce.unit, x.unit));
+  return (m || rule.measures[0]).k;
+}
+
+function ComputoMassimaModal({ project, pl, listino, onUpdateProject, onUpdateListino, onClose, onDrawRooms }) {
+  const mpp = metersPerPixel(pl);
+  const rooms = (pl.stanze || []).map((s) => ({ ...s, ...stanzaMisure(pl, mpp, s) }));
+  const catalog = React.useMemo(() => flattenListino(listino), [listino]);
+  const memo = listino?.massimaMemo || {};
+  const [step, setStep] = useState(1);
+  const [ans, setAns] = useState(() => {
+    const d = massimaDefaults(rooms);
+    const saved = pl.massima?.ans;
+    if (!saved) return d;
+    const ids = new Set(rooms.map((r) => r.id));
+    const pav = { ...d.pav }; Object.keys(saved.pav || {}).forEach((k) => { if (ids.has(k)) pav[k] = saved.pav[k]; });
+    return { ...d, ...saved, pav, demPav: (saved.demPav || []).filter((x) => ids.has(x)), bagni: (saved.bagni || []).filter((x) => ids.has(x)) };
+  });
+  const setA = (patch) => setAns((a) => ({ ...a, ...patch }));
+  const rules = massimaRules(ans, rooms);
+  // sel[regola] = { [chiave voce]: { on, m, qty } } — creato la prima volta che la regola si mostra
+  const [sel, setSel] = useState({});
+  const [addQ, setAddQ] = useState({});
+  const candidates = (rule) => {
+    const out = [];
+    const seen = new Set();
+    const push = (v, extra) => { const k = massimaVKey(v); if (seen.has(k)) return; seen.add(k); out.push({ v, ...extra }); };
+    (memo[rule.key] || []).forEach((e) => { const v = catalog.find((x) => (e.uid && x.uid === e.uid)) || catalog.find((x) => x.code === e.code); if (v) push(v, { mem: true, m: e.m }); });
+    const scored = catalog.map((v) => ({ v, s: massimaScore(v, rule.kw) })).filter((x) => x.s > 0 && rule.measures.some((m) => massimaUnitOk(x.v.unit, m.unit))).sort((a, b) => b.s - a.s).slice(0, 6);
+    const top = scored.length ? scored[0].s : 0;
+    scored.forEach((x, i) => push(x.v, { sug: !memo[rule.key] && x.s === top && i < 2 }));
+    Object.keys(sel[rule.key] || {}).forEach((k) => { const v = catalog.find((x) => massimaVKey(x) === k); if (v) push(v, { added: true }); });
+    return out;
+  };
+  const entryOf = (rule, c) => {
+    const st = sel[rule.key]?.[massimaVKey(c.v)];
+    if (st) return st;
+    return { on: !!(c.mem || c.sug), m: c.m && rule.measures.some((x) => x.k === c.m) ? c.m : massimaDefaultMeasure(rule, c.v), qty: null };
+  };
+  const setEntry = (rule, c, patch) => setSel((s) => {
+    const cur = { ...(s[rule.key] || {}) };
+    // alla prima modifica si "congelano" anche le altre voci della regola, così restano come si vedono
+    if (!s[rule.key]) candidates(rule).forEach((x) => { cur[massimaVKey(x.v)] = entryOf(rule, x); });
+    cur[massimaVKey(c.v)] = { ...(cur[massimaVKey(c.v)] || entryOf(rule, c)), ...patch };
+    return { ...s, [rule.key]: cur };
+  });
+  const lines = [];
+  rules.forEach((rule) => candidates(rule).forEach((c) => {
+    const e = entryOf(rule, c);
+    if (!e.on) return;
+    const meas = rule.measures.find((x) => x.k === e.m) || rule.measures[0];
+    const manual = e.qty != null && e.qty !== '';
+    const qty = manual ? parseEuro(e.qty) : meas.value;
+    lines.push({ rule, v: c.v, meas, qty, rows: manual ? [{ descr: `${rule.q} · quantità inserita a mano`, value: qty }] : meas.rows });
+  }));
+  const totI = lines.reduce((a, l) => a + l.qty * (l.v.impresaValue || 0), 0);
+  const totC = lines.reduce((a, l) => a + l.qty * (l.v.clienteValue || 0), 0);
+  const mqTot = rooms.reduce((a, r) => a + r.mq, 0);
+
+  const updateRoom = (id, patch) => onUpdateProject({ ...project, planimetrie: (project.planimetrie || []).map((p) => (p.id !== pl.id ? p : { ...p, stanze: (p.stanze || []).map((s) => (s.id === id ? { ...s, ...patch } : s)) })) });
+  const removeRoom = (id) => { if (!confirm('Eliminare questa stanza dalla planimetria?')) return; onUpdateProject({ ...project, planimetrie: (project.planimetrie || []).map((p) => (p.id !== pl.id ? p : { ...p, stanze: (p.stanze || []).filter((s) => s.id !== id) })) }); };
+
+  const create = () => {
+    if (!lines.length) { alert('Nessuna voce scelta: spunta almeno una voce del listino.'); return; }
+    const revisions = project.revisions || [];
+    const prev = [...revisions].reverse().find((r) => r.massima && String(r.massima.plId) === String(pl.id) && isRevisionEditable(r));
+    let replace = false;
+    if (prev) replace = confirm(`C'è già un computo di massima in attesa di approvazione ("${prev.customName || prev.label}").\n\nOK = lo sostituisco con questo nuovo\nAnnulla = ne creo un altro a parte`);
+    const fmt2 = (n) => String(Math.round(n * 100) / 100).replace('.', ',');
+    const items = lines.map((l, i) => {
+      const rows = l.rows.filter((r) => r.value).map((r) => ({ segno: '+', parUg: '', lung: '', larg: '', hPeso: '', valore: fmt2(r.value), descr: r.descr, rid: newMisRowId() }));
+      const base = newComputoItemFromVoce(l.v, l.qty, rows[0] || { segno: '+', parUg: '', lung: '', larg: '', hPeso: '', valore: fmt2(l.qty), descr: l.rule.q, rid: newMisRowId() });
+      const misurazioni = [{ rows: rows.length ? rows : base.misurazioni[0].rows }];
+      return { ...base, id: Date.now() + i + Math.random(), misurazioni, qty: fmt2(computeVoceQtyTotal(misurazioni, base.unitaCalcolo)) };
+    });
+    const real = items;
+    const total = formatEuro(sumImpresa(real));
+    const totalCliente = formatEuro(sumCliente(real));
+    const label = replace ? prev.label : `Revisione ${revisions.length + 1}`;
+    let rev = { id: Date.now(), label, customName: 'Preliminare di massima', dateCreated: nowLabel(), dateModified: nowLabel(), status: STATUS_OPTIONS[0], items, extraSections: [], total, totalCliente, massima: { plId: pl.id, data: isoToday() } };
+    rev = withInheritedSectionVat(rev, revisions);
+    const nextRevs = replace ? revisions.map((r) => (r === prev ? rev : r)) : [...revisions, rev];
+    onUpdateProject({ ...project, revisions: nextRevs, value: total, planimetrie: (project.planimetrie || []).map((p) => (p.id === pl.id ? { ...p, massima: { ans, data: isoToday() } } : p)) });
+    // memoria delle voci scelte per ogni risposta (per i prossimi computi di massima con questo listino)
+    const nextMemo = { ...memo };
+    rules.forEach((rule) => { nextMemo[rule.key] = candidates(rule).map((c) => ({ c, e: entryOf(rule, c) })).filter((x) => x.e.on).map((x) => ({ uid: x.c.v.uid || null, code: x.c.v.code, m: x.e.m })); });
+    onUpdateListino({ ...listino, massimaMemo: nextMemo });
+    alert(`Creato il computo "Preliminare di massima" (${label}) con ${items.length} voci: totale cliente ${totalCliente}.\nLo trovi nel progetto, in attesa di approvazione.`);
+    onClose();
+  };
+
+  const box = { background: C.white, borderRadius: 18, width: '100%', maxWidth: 980, maxHeight: '92vh', overflowY: 'auto', boxShadow: '0 20px 60px rgba(0,0,0,.3)', fontFamily: FONT, color: C.black, fontSize: 15 };
+  const chip = (on, label, onClick, key) => <button key={key || label} onClick={onClick} style={{ border: `1px solid ${on ? C.maroon : C.paleGray}`, background: on ? '#F6E9E6' : C.white, color: on ? C.maroon : C.black, fontWeight: on ? 600 : 400, borderRadius: 999, padding: '8px 14px', fontSize: 14.5, cursor: 'pointer', fontFamily: FONT }}>{label}</button>;
+  const num = (val, onChange, w = 80) => <input type="number" min="0" step="any" value={val} onChange={(e) => onChange(e.target.value)} style={{ width: w, fontSize: 15, padding: '7px 9px', borderRadius: 9, border: `1px solid ${C.paleGray}`, fontFamily: FONT }} />;
+  const toggleId = (list, id) => (list.includes(id) ? list.filter((x) => x !== id) : [...list, id]);
+  const qb = (n, t, h, children) => (
+    <div key={n} style={{ borderTop: `1px dashed ${C.paleGray}`, padding: '14px 0 6px' }}>
+      <div style={{ fontWeight: 600, fontSize: 16, marginBottom: h ? 2 : 8 }}>{n}. {t}</div>
+      {h && <div style={{ color: C.gray, fontSize: 13, marginBottom: 8 }}>{h}</div>}
+      <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center' }}>{children}</div>
+    </div>
+  );
+  const STEPS = ['Stanze', 'Domande', 'Voci del listino', 'Riepilogo'];
+  const btnP = { background: C.maroon, color: C.white, border: 'none', borderRadius: 999, padding: '11px 20px', fontSize: 15, fontWeight: 600, cursor: 'pointer', fontFamily: FONT };
+  const btnG = { ...btnP, background: C.white, color: C.black, border: `1px solid ${C.paleGray}` };
+  const th = { textAlign: 'left', color: C.gray, fontWeight: 500, fontSize: 12, textTransform: 'uppercase', letterSpacing: 0.4, padding: '6px', borderBottom: `1px solid ${C.paleGray}` };
+  const td = { padding: '8px 6px', borderBottom: '1px solid #F0EAE2', verticalAlign: 'middle' };
+
+  return createPortal(
+    <div onClick={onClose} style={{ position: 'fixed', inset: 0, zIndex: 300, background: 'rgba(33,26,22,.45)', display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 12 }}>
+      <div onClick={(e) => e.stopPropagation()} style={box}>
+        <div style={{ position: 'sticky', top: 0, background: C.white, zIndex: 2, padding: '18px 22px 12px', borderBottom: `1px solid ${C.paleGray}` }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 10 }}>
+            <div>
+              <div style={{ fontSize: 21, fontWeight: 600 }}>Computo di massima</div>
+              <div style={{ fontSize: 13, color: C.gray }}>{project.name} · planimetria n. {pl.numero || '?'} «{pl.titolo || planFileTitle(pl.name)}» · listino «{listino?.name || '—'}»</div>
+            </div>
+            <button onClick={onClose} style={{ border: 'none', background: 'none', fontSize: 20, cursor: 'pointer', color: C.gray }}>✕</button>
+          </div>
+          <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 12 }}>
+            {STEPS.map((t, i) => <button key={t} onClick={() => setStep(i + 1)} disabled={!rooms.length && i > 0} style={{ border: `1px solid ${step === i + 1 ? C.maroon : C.paleGray}`, background: step === i + 1 ? C.maroon : C.white, color: step === i + 1 ? C.white : C.black, borderRadius: 999, padding: '8px 14px', fontSize: 14, cursor: 'pointer', fontFamily: FONT }}><b style={{ marginRight: 5 }}>{i + 1}</b>{t}</button>)}
+          </div>
+        </div>
+        <div style={{ padding: '14px 22px 22px' }}>
+          {step === 1 && (
+            <>
+              <p style={{ fontSize: 14, color: '#5A514C', margin: '0 0 12px' }}>Le stanze si disegnano sulla planimetria con <b>⌂ Stanza</b> (clic sui vertici, poi «Fine»): Quant calcola superficie e perimetro. Qui puoi cambiare nome e tipo: il tipo serve a precompilare le domande (bagni, cucina, pavimenti).</p>
+              {!mpp && <p style={{ color: C.maroon, fontSize: 14 }}>Calibra prima la scala della planimetria.</p>}
+              {!rooms.length ? (
+                <div style={{ background: '#FFF6E0', border: '1px solid #E8C56A', borderRadius: 12, padding: '12px 14px', fontSize: 14.5 }}>
+                  Nessuna stanza disegnata su questa planimetria. <button onClick={onDrawRooms} style={{ ...btnP, padding: '7px 14px', fontSize: 14, marginLeft: 8 }}>⌂ Disegna le stanze</button>
+                </div>
+              ) : (
+                <>
+                  <div style={{ overflowX: 'auto' }}>
+                    <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 14.5 }}>
+                      <thead><tr><th style={th}>Stanza</th><th style={th}>Tipo</th><th style={{ ...th, textAlign: 'right' }}>m²</th><th style={{ ...th, textAlign: 'right' }}>Perimetro</th><th style={th} /></tr></thead>
+                      <tbody>
+                        {rooms.map((r) => (
+                          <tr key={r.id}>
+                            <td style={td}><input value={r.nome} onChange={(e) => updateRoom(r.id, { nome: e.target.value })} style={{ fontSize: 14.5, padding: '6px 8px', borderRadius: 8, border: `1px solid ${C.paleGray}`, width: 170, maxWidth: '100%', fontFamily: FONT }} /></td>
+                            <td style={td}><select value={r.tipo} onChange={(e) => updateRoom(r.id, { tipo: e.target.value })} style={{ fontSize: 14.5, padding: '6px 8px', borderRadius: 8, border: `1px solid ${C.paleGray}`, fontFamily: FONT }}>{Object.keys(STANZA_TIPI).map((t) => <option key={t}>{t}</option>)}</select></td>
+                            <td style={{ ...td, textAlign: 'right' }}>{mFmt(r.mq)}</td>
+                            <td style={{ ...td, textAlign: 'right', whiteSpace: 'nowrap' }}>{mFmt(r.per)} ml</td>
+                            <td style={{ ...td, textAlign: 'right' }}><button onClick={() => removeRoom(r.id)} style={{ border: 'none', background: 'none', cursor: 'pointer', color: C.maroon, fontSize: 15 }}>🗑</button></td>
+                          </tr>
+                        ))}
+                        <tr><td style={td}><b>Totale</b></td><td style={td} /><td style={{ ...td, textAlign: 'right' }}><b>{mFmt(mqTot)}</b></td><td style={td} /><td style={td} /></tr>
+                      </tbody>
+                    </table>
+                  </div>
+                  <div style={{ display: 'flex', gap: 14, flexWrap: 'wrap', alignItems: 'center', marginTop: 12, fontSize: 14.5 }}>
+                    <span>Altezza dei locali {num(ans.h, (v) => setA({ h: v }))} m</span>
+                    <span>Altezza rivestimenti bagno {num(ans.hRiv, (v) => setA({ hRiv: v }))} m</span>
+                  </div>
+                  {pl.massima?.data && <p style={{ fontSize: 13, color: C.gray, margin: '10px 0 0' }}>Risposte riprese dall'ultimo computo di massima di questa planimetria ({itDate(pl.massima.data)}).</p>}
+                  <div style={{ display: 'flex', gap: 10, marginTop: 16, flexWrap: 'wrap' }}>
+                    <button onClick={onDrawRooms} style={btnG}>⌂ Disegna altre stanze</button>
+                    <button onClick={() => setStep(2)} style={btnP}>Avanti: domande →</button>
+                  </div>
+                </>
+              )}
+            </>
+          )}
+          {step === 2 && (
+            <>
+              <p style={{ fontSize: 14, color: '#5A514C', margin: '0 0 4px' }}>Le risposte con le stanze partono già compilate in base al tipo di stanza: basta correggere.</p>
+              {qb(1, "Che tipo di intervento è?", "Cambiando la scelta si ricompilano le risposte qui sotto.", <>
+                {[['completa', 'Ristrutturazione completa'], ['parziale', 'Ristrutturazione parziale'], ['finiture', 'Solo finiture']].map(([k, l]) => chip(ans.tipoInt === k, l, () => setAns((a) => ({ ...massimaDefaults(rooms, k), h: a.h, hRiv: a.hRiv, finestre: a.finestre, porte: a.porte, clima: a.clima }))))}
+              </>)}
+              {qb(2, "In quali stanze si tolgono i pavimenti esistenti?", null, <>{rooms.map((r) => chip(ans.demPav.includes(r.id), r.nome, () => setA({ demPav: toggleId(ans.demPav, r.id) }), r.id))}</>)}
+              {qb(3, "Nuovi pavimenti: che materiale in ogni stanza?", null, <>
+                <div style={{ width: '100%', display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(230px, 1fr))', gap: 8 }}>
+                  {rooms.map((r) => (
+                    <label key={r.id} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, border: `1px solid ${C.paleGray}`, borderRadius: 10, padding: '6px 10px', fontSize: 14.5 }}>
+                      <span>{r.nome} <span style={{ color: C.gray, fontSize: 12.5 }}>{mFmt(r.mq)} m²</span></span>
+                      <select value={ans.pav[r.id] || 'no'} onChange={(e) => setA({ pav: { ...ans.pav, [r.id]: e.target.value } })} style={{ fontSize: 14, padding: '5px 6px', borderRadius: 8, border: `1px solid ${C.paleGray}`, fontFamily: FONT }}>
+                        <option value="legno">legno</option><option value="ceramica">gres / ceramica</option><option value="no">nessuno</option>
+                      </select>
+                    </label>
+                  ))}
+                </div>
+              </>)}
+              {qb(4, "Si spostano delle pareti?", "Metri lineari circa (le misure precise si possono poi aggiungere con «Lunghezza»).", <>
+                <span>Da demolire {num(ans.tramDem, (v) => setA({ tramDem: v }))} ml</span><span>Nuove {num(ans.tramNew, (v) => setA({ tramNew: v }))} ml</span>
+              </>)}
+              {qb(5, "Impianto elettrico", null, <>{[['completo', 'Da rifare completamente'], ['adeguamento', 'Solo adeguamento / qualche punto'], ['no', 'Non si tocca']].map(([k, l]) => chip(ans.elettrico === k, l, () => setA({ elettrico: k })))}</>)}
+              {qb(6, "Quali bagni si rifanno?", null, <>{rooms.filter((r) => r.tipo === 'Bagno').length ? rooms.filter((r) => r.tipo === 'Bagno').map((r) => chip(ans.bagni.includes(r.id), r.nome, () => setA({ bagni: toggleId(ans.bagni, r.id) }), r.id)) : <span style={{ color: C.gray, fontSize: 14 }}>Nessuna stanza di tipo «Bagno» (si cambia al passo 1).</span>}</>)}
+              {qb(7, "In cucina si spostano gli attacchi?", null, <>{chip(ans.cucina, 'Sì', () => setA({ cucina: true }))}{chip(!ans.cucina, 'No', () => setA({ cucina: false }))}</>)}
+              {qb(8, "Serramenti", null, <><span>Finestre da sostituire {num(ans.finestre, (v) => setA({ finestre: v }))}</span><span>Porte interne nuove {num(ans.porte, (v) => setA({ porte: v }))}</span></>)}
+              {qb(9, "Tinteggiatura di tutte le stanze?", null, <>{chip(ans.tinte, 'Sì', () => setA({ tinte: true }))}{chip(!ans.tinte, 'No', () => setA({ tinte: false }))}</>)}
+              {qb(10, "Climatizzazione: quanti split?", null, <><span>{num(ans.clima, (v) => setA({ clima: v }))} split</span></>)}
+              <div style={{ display: 'flex', gap: 10, marginTop: 16, flexWrap: 'wrap' }}>
+                <button onClick={() => setStep(1)} style={btnG}>← Stanze</button>
+                <button onClick={() => setStep(3)} style={btnP}>Avanti: voci del listino →</button>
+              </div>
+            </>
+          )}
+          {step === 3 && (
+            <>
+              <p style={{ fontSize: 14, color: '#5A514C', margin: '0 0 12px' }}>Per ogni risposta spunta le voci del listino da usare e scegli da quale misura prendere la quantità. <b>Proposta</b> = scelta da Quant per parole e unità di misura; <b>come l'ultima volta</b> = voce che avevi scelto nei computi di massima precedenti. Quant ricorda le scelte quando crei il computo.</p>
+              {rules.map((rule) => {
+                const cands = candidates(rule);
+                const q = (addQ[rule.key] || '').trim();
+                const found = q.length >= 2 ? catalog.filter((v) => massimaNorm(`${v.code} ${v.desc}`).includes(massimaNorm(q))).slice(0, 8) : [];
+                return (
+                  <div key={rule.key} style={{ background: '#FAF7F2', border: `1px solid ${C.paleGray}`, borderRadius: 14, padding: 14, marginBottom: 12 }}>
+                    <div style={{ fontWeight: 600, fontSize: 15.5 }}>{rule.q}: {rule.a} {rule.det && <span style={{ fontWeight: 400, color: C.gray }}>· {rule.det}</span>}</div>
+                    {!cands.length && <p style={{ fontSize: 13.5, color: C.gray, margin: '6px 0' }}>Nessuna voce adatta trovata nel listino: cercala qui sotto oppure lascia vuoto.</p>}
+                    <div style={{ overflowX: 'auto' }}>
+                      <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 14, marginTop: 6 }}>
+                        <tbody>
+                          {cands.map((c) => {
+                            const e = entryOf(rule, c);
+                            const meas = rule.measures.find((x) => x.k === e.m) || rule.measures[0];
+                            const qty = e.qty != null && e.qty !== '' ? parseEuro(e.qty) : meas.value;
+                            const unitWarn = !massimaUnitOk(c.v.unit, meas.unit);
+                            return (
+                              <tr key={massimaVKey(c.v)} style={{ opacity: e.on ? 1 : 0.7 }}>
+                                <td style={{ ...td, minWidth: 260 }}>
+                                  <label style={{ display: 'flex', gap: 9, alignItems: 'flex-start', cursor: 'pointer' }}>
+                                    <input type="checkbox" checked={e.on} onChange={() => setEntry(rule, c, { on: !e.on })} style={{ width: 19, height: 19, marginTop: 1, accentColor: C.maroon, flex: 'none' }} />
+                                    <span><b>{c.v.code}</b> {String(c.v.desc || '').slice(0, 110)}
+                                      {c.mem && <span style={{ marginLeft: 6, fontSize: 11, fontWeight: 600, background: '#E3F1E8', color: '#2F7A4B', borderRadius: 999, padding: '2px 8px' }}>come l'ultima volta</span>}
+                                      {c.sug && <span style={{ marginLeft: 6, fontSize: 11, fontWeight: 600, background: '#F6E9E6', color: C.maroon, borderRadius: 999, padding: '2px 8px' }}>proposta</span>}
+                                    </span>
+                                  </label>
+                                </td>
+                                <td style={td}>
+                                  <select value={e.m} onChange={(ev) => setEntry(rule, c, { m: ev.target.value, qty: null })} style={{ fontSize: 13, padding: '5px 6px', borderRadius: 8, border: `1px solid ${unitWarn ? C.maroon : C.paleGray}`, maxWidth: 250, fontFamily: FONT }}>
+                                    {rule.measures.map((m) => <option key={m.k} value={m.k}>{m.label}</option>)}
+                                  </select>
+                                  {unitWarn && <div style={{ fontSize: 11.5, color: C.maroon }}>Unità della voce: {c.v.unit}</div>}
+                                </td>
+                                <td style={{ ...td, textAlign: 'right', whiteSpace: 'nowrap' }}>
+                                  <input value={e.qty != null ? e.qty : mFmt(meas.value)} onChange={(ev) => setEntry(rule, c, { qty: ev.target.value })} style={{ width: 82, fontSize: 14, padding: '5px 7px', borderRadius: 8, border: `1px solid ${e.qty != null ? C.maroon : C.paleGray}`, textAlign: 'right', fontFamily: FONT }} title="Si può correggere a mano" /> {c.v.unit}
+                                </td>
+                                <td style={{ ...td, textAlign: 'right', whiteSpace: 'nowrap', color: C.gray }}>{formatEuro(c.v.clienteValue || 0)}</td>
+                                <td style={{ ...td, textAlign: 'right', whiteSpace: 'nowrap', fontWeight: 600 }}>{e.on ? formatEuro(qty * (c.v.clienteValue || 0)) : '—'}</td>
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    </div>
+                    <div style={{ marginTop: 8, position: 'relative' }}>
+                      <input value={addQ[rule.key] || ''} onChange={(e) => setAddQ((s) => ({ ...s, [rule.key]: e.target.value }))} placeholder="+ Aggiungi un'altra voce: cerca per codice o descrizione…" style={{ width: '100%', maxWidth: 460, fontSize: 14, padding: '7px 10px', borderRadius: 999, border: `1px solid ${C.paleGray}`, fontFamily: FONT }} />
+                      {found.length > 0 && (
+                        <div style={{ marginTop: 4, background: C.white, border: `1px solid ${C.paleGray}`, borderRadius: 10, maxWidth: 560, overflow: 'hidden' }}>
+                          {found.map((v) => (
+                            <button key={massimaVKey(v)} onClick={() => { setEntry(rule, { v }, { on: true, m: massimaDefaultMeasure(rule, v), qty: null }); setAddQ((s) => ({ ...s, [rule.key]: '' })); }} style={{ display: 'block', width: '100%', textAlign: 'left', border: 'none', borderBottom: '1px solid #F0EAE2', background: C.white, padding: '8px 10px', fontSize: 13.5, cursor: 'pointer', fontFamily: FONT }}>
+                              <b>{v.code}</b> {String(v.desc || '').slice(0, 90)} <span style={{ color: C.gray }}>· {v.unit}</span>
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+              <div style={{ display: 'flex', gap: 10, marginTop: 8, flexWrap: 'wrap' }}>
+                <button onClick={() => setStep(2)} style={btnG}>← Domande</button>
+                <button onClick={() => setStep(4)} style={btnP}>Avanti: riepilogo →</button>
+              </div>
+            </>
+          )}
+          {step === 4 && (() => {
+            const secs = [];
+            lines.forEach((l) => { const k = l.v.macro || 'Voci varie'; let s = secs.find((x) => x.k === k); if (!s) { s = { k, n: 0, i: 0, c: 0 }; secs.push(s); } s.n++; s.i += l.qty * (l.v.impresaValue || 0); s.c += l.qty * (l.v.clienteValue || 0); });
+            const row = (a, b, big) => <div style={{ display: 'flex', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap', fontSize: big ? 18 : 15, padding: big ? '12px 0 2px' : '3px 0' }}><span style={{ color: big ? C.black : C.gray }}>{a}</span>{big ? <b style={{ color: C.maroon, fontSize: 22 }}>{b}</b> : <span>{b}</span>}</div>;
+            return (
+              <>
+                <p style={{ fontSize: 14, color: '#5A514C', margin: '0 0 10px' }}>{mFmt(mqTot)} m² · {rooms.length} stanze · {lines.length} voci. Stima preliminare: le quantità vengono da misure veloci e regole semplici, da rifinire nel computo.</p>
+                <div style={{ overflowX: 'auto' }}>
+                  <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 14.5 }}>
+                    <thead><tr><th style={th}>Sezione</th><th style={{ ...th, textAlign: 'right' }}>Voci</th><th style={{ ...th, textAlign: 'right' }}>Impresa</th><th style={{ ...th, textAlign: 'right' }}>Cliente</th></tr></thead>
+                    <tbody>{secs.map((s) => <tr key={s.k}><td style={td}>{s.k}</td><td style={{ ...td, textAlign: 'right' }}>{s.n}</td><td style={{ ...td, textAlign: 'right' }}>{formatEuro(s.i)}</td><td style={{ ...td, textAlign: 'right', fontWeight: 600 }}>{formatEuro(s.c)}</td></tr>)}</tbody>
+                  </table>
+                </div>
+                {row('Totale cliente (IVA esclusa)', formatEuro(totC), true)}
+                {row('Forbice di massima ±15%', `${formatEuro(totC * 0.85)} – ${formatEuro(totC * 1.15)}`)}
+                {row('Totale impresa · margine', `${formatEuro(totI)} · ${formatEuro(totC - totI)}`)}
+                {mqTot > 0 && row('Costo al m²', `${formatEuro(totC / mqTot)}/m²`)}
+                <div style={{ display: 'flex', gap: 10, marginTop: 16, flexWrap: 'wrap' }}>
+                  <button onClick={() => setStep(3)} style={btnG}>← Voci</button>
+                  <button onClick={create} style={btnP}>Crea computo preliminare</button>
+                </div>
+                <p style={{ fontSize: 13, color: C.gray, margin: '10px 0 0' }}>Verrà creata la revisione «Preliminare di massima», in attesa di approvazione. Ogni voce ha nel dettaglio misurazioni le righe per stanza con la formula usata. Se correggi le stanze, riapri questa finestra e ricrea il preliminare: le risposte restano salvate.</p>
+              </>
+            );
+          })()}
+        </div>
+      </div>
+    </div>,
+    document.body,
+  );
+}
+
+function RilievoPage({ projects, setProjects, listini, onUpdateListini, initialProjectId, orgId, renderComputo }) {
   // Finestra divisa: a sinistra il rilievo, a destra il computo dello stesso progetto (modificabile), per
   // vedere subito le voci che si aggiornano e correggere senza cambiare pagina. Solo su schermi larghi.
   const [split, setSplit] = useState(false);
@@ -7649,6 +8117,8 @@ function RilievoPage({ projects, setProjects, listini, initialProjectId, orgId, 
   // non vengono salvati, contano solo mentre questa pagina è aperta — chiave per planimetria, come nel resto del rilievo.
   const [planMode, setPlanModeRaw] = useState({});
   const [planDraft, setPlanDraft] = useState({});
+  const [stanzaNew, setStanzaNew] = useState(null); // { plId, points, nome, tipo } mentre si dà il nome a una stanza appena disegnata
+  const [massimaPlId, setMassimaPlId] = useState(null); // planimetria della finestra "Computo di massima"
   const setPlanMode = (plId, mode) => { setPlanModeRaw((m) => ({ ...m, [plId]: mode })); setPlanDraft((d) => ({ ...d, [plId]: [] })); setMagnifier(null); };
 
   // Zoom/pan per planimetria: { scale, tx, ty } in pixel di "viewport" — il contenuto (immagine + svg +
@@ -7990,11 +8460,23 @@ function RilievoPage({ projects, setProjects, listini, initialProjectId, orgId, 
   const finishPlanShape = (pl) => {
     const mode = planMode[pl.id];
     const draft = planDraft[pl.id] || [];
-    const minPoints = mode === 'area' ? 3 : 2;
+    const minPoints = mode === 'area' || mode === 'stanza' ? 3 : 2;
     if (draft.length < minPoints) { alert(`Servono almeno ${minPoints} punti prima di premere "Fine".`); return; }
     const mpp = metersPerPixel(pl);
     if (!mpp) { alert('Calibra prima la scala di questa planimetria (bottone "Calibra scala").'); return; }
+    if (mode === 'stanza') {
+      const n = (pl.stanze || []).length + 1;
+      setStanzaNew({ plId: pl.id, points: draft, nome: `Stanza ${n}`, tipo: 'Camera', auto: true });
+      return;
+    }
     setPlanModal({ kind: 'shape-new', plId: pl.id, shapeType: mode, points: draft });
+  };
+  const saveStanzaNew = () => {
+    if (!stanzaNew) return;
+    const st = { id: `st${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`, nome: (stanzaNew.nome || '').trim() || stanzaNew.tipo, tipo: stanzaNew.tipo, points: stanzaNew.points };
+    onUpdateProject({ ...project, planimetrie: (project.planimetrie || []).map((p) => (p.id === stanzaNew.plId ? { ...p, stanze: [...(p.stanze || []), st] } : p)) });
+    setPlanDraft((d) => ({ ...d, [stanzaNew.plId]: [] }));
+    setStanzaNew(null);
   };
 
   const removePlanShape = (plId, shapeId) => {
@@ -8290,7 +8772,7 @@ function RilievoPage({ projects, setProjects, listini, initialProjectId, orgId, 
         {(project.planimetrie || []).map((pl) => {
           const mode = planMode[pl.id] || 'punto';
           const draft = planDraft[pl.id] || [];
-          const isDrawing = mode === 'area' || mode === 'lunghezza';
+          const isDrawing = mode === 'area' || mode === 'lunghezza' || mode === 'stanza';
           const mpp = metersPerPixel(pl);
           const view = getView(pl.id);
           const isEditingThisPl = editingShape && editingShape.plId === pl.id;
@@ -8327,6 +8809,7 @@ function RilievoPage({ projects, setProjects, listini, initialProjectId, orgId, 
                 {modeBtn('calibra', mpp ? '📏 Ricalibra' : '📏 Calibra scala', 'Clicca due punti di cui conosci la distanza reale, per convertire i disegni in metri')}
                 {modeBtn('area', '▭ Area', 'Disegna un poligono: calcola m², o m³ se indichi un\'altezza (anche a falda, con minima e massima)')}
                 {modeBtn('lunghezza', '／ Lunghezza', 'Disegna una linea: calcola i metri lineari, o i m² di una parete se indichi un\'altezza')}
+                {modeBtn('stanza', '⌂ Stanza', 'Disegna il contorno di una stanza per il computo di massima: calcola superficie e perimetro (non va da sola nel computo)')}
                 <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4, marginLeft: 6, paddingLeft: 8, borderLeft: `1px solid ${C.paleGray}` }} title="Colore delle prossime aree/lunghezze">
                   <span style={{ fontSize: 11, color: C.gray, marginRight: 2 }}>Colore</span>
                   <button onClick={() => setDrawColor(null)} title="Automatico (cambia a ogni misura)" style={{ fontSize: 10.5, fontWeight: 600, padding: '4px 7px', borderRadius: 999, cursor: 'pointer', border: `1.5px solid ${drawColor ? C.paleGray : C.black}`, background: C.white, color: C.black }}>Auto</button>
@@ -8347,6 +8830,15 @@ function RilievoPage({ projects, setProjects, listini, initialProjectId, orgId, 
                 </span>
               </div>
 
+              {(mode === 'stanza' || (pl.stanze || []).length > 0) && (
+                <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap', padding: '8px 12px', background: '#F3F0FA', borderBottom: `1px solid ${C.paleGray}`, fontSize: 13 }}>
+                  <span style={{ color: C.darkGray }}>
+                    ⌂ {(pl.stanze || []).length ? `${pl.stanze.length} ${pl.stanze.length === 1 ? 'stanza' : 'stanze'} · ${mFmt((pl.stanze || []).reduce((a, st) => a + stanzaMisure(pl, mpp, st).mq, 0))} m²` : 'Nessuna stanza'}
+                    {mode === 'stanza' && <span style={{ color: C.gray }}> — clicca i vertici della stanza, poi «✓ Fine»{mpp ? '' : ' (calibra prima la scala)'}</span>}
+                  </span>
+                  <button onClick={() => { setPlanMode(pl.id, 'punto'); setMassimaPlId(pl.id); }} disabled={!mpp} style={{ ...rowBtnStyle, background: C.maroon, color: C.white, borderColor: C.maroon, marginLeft: 'auto', fontSize: 12.5 }}>🧮 Computo di massima</button>
+                </div>
+              )}
               {isEditingThisPl && (
                 <div style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '7px 12px', background: '#FBEFE9', borderBottom: `1px solid ${C.paleGray}` }}>
                   <span style={{ fontSize: 11, color: C.darkGray, fontWeight: 600 }}>✏️ Modifica forma in corso: trascina i punti, poi salva o annulla.</span>
@@ -8444,6 +8936,15 @@ function RilievoPage({ projects, setProjects, listini, initialProjectId, orgId, 
                   )}
 
                   <svg viewBox="0 0 100 100" preserveAspectRatio="none" style={{ position: 'absolute', inset: 0, width: '100%', height: '100%', pointerEvents: 'none' }}>
+                    {(pl.stanze || []).map((st) => {
+                      const col = STANZA_TIPI[st.tipo] || STANZA_TIPI.Altro;
+                      const ptsAttr = st.points.map((p) => `${p.x},${p.y}`).join(' ');
+                      return (
+                        <g key={st.id} style={{ pointerEvents: 'none', opacity: selMeasure && selMeasure.plId === pl.id ? 0.35 : 1 }}>
+                          <polygon points={ptsAttr} fill={col} fillOpacity={0.1} stroke={col} strokeWidth={1.6} strokeDasharray="5 4" strokeLinejoin="round" vectorEffect="non-scaling-stroke" />
+                        </g>
+                      );
+                    })}
                     {(pl.shapes || []).map((s) => {
                       const isEditingThis = editingShape && editingShape.plId === pl.id && editingShape.shapeId === s.id;
                       const pts = isEditingThis ? editingShape.points : s.points;
@@ -8565,6 +9066,17 @@ function RilievoPage({ projects, setProjects, listini, initialProjectId, orgId, 
                     );
                   })()}
 
+                  {(pl.stanze || []).map((st) => {
+                    const cx = st.points.reduce((a, p) => a + p.x, 0) / st.points.length;
+                    const cy = st.points.reduce((a, p) => a + p.y, 0) / st.points.length;
+                    const ms = stanzaMisure(pl, mpp, st);
+                    return (
+                      <div key={`stl${st.id}`} style={{ position: 'absolute', left: `${cx}%`, top: `${cy}%`, transform: `translate(-50%, -50%) scale(${1 / view.scale})`, pointerEvents: 'none', zIndex: 2, textAlign: 'center', background: 'rgba(255,255,255,0.82)', borderRadius: 6, padding: '1px 6px', border: `1px dashed ${STANZA_TIPI[st.tipo] || STANZA_TIPI.Altro}`, whiteSpace: 'nowrap' }}>
+                        <div style={{ fontSize: 11, fontWeight: 700, color: '#1A1A1A' }}>⌂ {st.nome}</div>
+                        <div style={{ fontSize: 10, color: '#444' }}>{mFmt(ms.mq)} m²</div>
+                      </div>
+                    );
+                  })}
                   {pl.markers.map((m) => (
                     <div
                       key={m.id}
@@ -8778,6 +9290,45 @@ function RilievoPage({ projects, setProjects, listini, initialProjectId, orgId, 
         </div>,
         document.body,
       )}
+      {stanzaNew && createPortal(
+        <div onClick={() => setStanzaNew(null)} style={{ position: 'fixed', inset: 0, zIndex: 300, background: 'rgba(33,26,22,.45)', display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 12 }}>
+          <div onClick={(e) => e.stopPropagation()} style={{ background: C.white, borderRadius: 16, padding: 22, width: '100%', maxWidth: 400, fontFamily: FONT, boxShadow: '0 12px 40px rgba(0,0,0,.25)' }}>
+            <div style={{ fontSize: 18, fontWeight: 600, marginBottom: 4 }}>Nuova stanza</div>
+            <p style={{ fontSize: 13, color: C.gray, margin: '0 0 14px' }}>{(() => { const pl = (project.planimetrie || []).find((p) => p.id === stanzaNew.plId); const ms = pl ? stanzaMisure(pl, metersPerPixel(pl), { points: stanzaNew.points }) : { mq: 0, per: 0 }; return `${mFmt(ms.mq)} m² · perimetro ${mFmt(ms.per)} ml`; })()}</p>
+            <label style={{ display: 'block', fontSize: 13, color: C.gray, marginBottom: 4 }}>Tipo</label>
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginBottom: 12 }}>
+              {Object.keys(STANZA_TIPI).map((t) => {
+                const on = stanzaNew.tipo === t;
+                const pl = (project.planimetrie || []).find((p) => p.id === stanzaNew.plId);
+                const n = (pl?.stanze || []).filter((x) => x.tipo === t).length;
+                return <button key={t} onClick={() => setStanzaNew((s) => ({ ...s, tipo: t, nome: s.auto ? (n ? `${t} ${n + 1}` : t) : s.nome }))} style={{ border: `1px solid ${on ? STANZA_TIPI[t] : C.paleGray}`, background: on ? STANZA_TIPI[t] : C.white, color: on ? C.white : C.black, borderRadius: 999, padding: '7px 12px', fontSize: 14, cursor: 'pointer', fontFamily: FONT }}>{t}</button>;
+              })}
+            </div>
+            <label style={{ display: 'block', fontSize: 13, color: C.gray, marginBottom: 4 }}>Nome</label>
+            <input autoFocus value={stanzaNew.nome} onChange={(e) => setStanzaNew((s) => ({ ...s, nome: e.target.value, auto: false }))} onKeyDown={(e) => { if (e.key === 'Enter') saveStanzaNew(); }} style={{ width: '100%', boxSizing: 'border-box', fontSize: 15, padding: '9px 11px', borderRadius: 10, border: `1px solid ${C.paleGray}`, fontFamily: FONT }} />
+            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 16 }}>
+              <button onClick={() => setStanzaNew(null)} style={{ border: `1px solid ${C.paleGray}`, background: C.white, borderRadius: 999, padding: '9px 16px', fontSize: 14, cursor: 'pointer', fontFamily: FONT }}>Annulla</button>
+              <button onClick={saveStanzaNew} style={{ border: 'none', background: C.maroon, color: C.white, borderRadius: 999, padding: '9px 18px', fontSize: 14, fontWeight: 600, cursor: 'pointer', fontFamily: FONT }}>Salva stanza</button>
+            </div>
+          </div>
+        </div>,
+        document.body,
+      )}
+      {massimaPlId != null && (() => {
+        const mpl = (project.planimetrie || []).find((p) => p.id === massimaPlId);
+        if (!mpl) return null;
+        return (
+          <ComputoMassimaModal
+            project={project}
+            pl={mpl}
+            listino={activeListino}
+            onUpdateProject={onUpdateProject}
+            onUpdateListino={(l) => onUpdateListini && onUpdateListini((ls) => ls.map((x) => (x.id === l.id ? l : x)))}
+            onClose={() => setMassimaPlId(null)}
+            onDrawRooms={() => { setMassimaPlId(null); setPlanMode(mpl.id, 'stanza'); }}
+          />
+        );
+      })()}
       {planModal && modalProps && (
         <PlanLinkModal
           {...modalProps}
@@ -12124,6 +12675,125 @@ function OffertaDettaglioModal({ offerta, link, project, busy, onBack, onAccept,
   );
 }
 
+// --- PDF su telefono e tablet ---
+// Su iPhone/iPad/Android la stampa del browser (window.print) non permette di salvare il PDF in modo semplice
+// (e nelle app aggiunte alla schermata Home spesso non parte proprio). Sui dispositivi touch il PDF si crea
+// quindi come vero file e si offre con una finestrella: Condividi/salva (foglio di condivisione del telefono,
+// da cui "Salva su File", Mail, WhatsApp…), Scarica, Apri.
+const isTouchPdfDevice = () => {
+  try { return !!(window.matchMedia && window.matchMedia('(pointer: coarse)').matches); } catch { return false; }
+};
+const pdfSafeName = (x) => String(x || '').replace(/[^a-z0-9]+/gi, '_').replace(/^_|_$/g, '');
+function offerPdfFile(blob, filename) {
+  const url = URL.createObjectURL(blob);
+  let file = null;
+  try { file = new File([blob], filename, { type: 'application/pdf' }); } catch { file = null; }
+  const canShare = !!(file && navigator.canShare && navigator.share && (() => { try { return navigator.canShare({ files: [file] }); } catch { return false; } })());
+  const wrap = document.createElement('div');
+  wrap.style.cssText = 'position:fixed;inset:0;z-index:5000;background:rgba(33,26,22,.45);display:flex;align-items:center;justify-content:center;padding:16px;font-family:Inter,system-ui,-apple-system,sans-serif';
+  const card = document.createElement('div');
+  card.style.cssText = 'background:#fff;border-radius:18px;padding:22px 20px;width:100%;max-width:400px;box-shadow:0 12px 40px rgba(0,0,0,.25);text-align:center';
+  const h = document.createElement('div'); h.textContent = 'PDF pronto'; h.style.cssText = 'font-size:19px;font-weight:600;color:#2B2321;margin-bottom:6px';
+  const n = document.createElement('div'); n.textContent = filename; n.style.cssText = 'font-size:13px;color:#8B8178;margin-bottom:18px;word-break:break-all';
+  card.append(h, n);
+  const close = () => { wrap.remove(); setTimeout(() => URL.revokeObjectURL(url), 60000); };
+  const btn = (label, primary) => {
+    const b = document.createElement(primary === 'a' ? 'a' : 'button');
+    b.textContent = label;
+    b.style.cssText = `display:block;width:100%;box-sizing:border-box;margin:0 0 10px;padding:14px 16px;border-radius:999px;font-size:16px;font-weight:600;text-decoration:none;cursor:pointer;font-family:inherit;${primary === true ? 'background:#862D2D;color:#fff;border:none' : 'background:#fff;color:#2B2321;border:1px solid #DCD3C8'}`;
+    return b;
+  };
+  if (canShare) {
+    const b = btn('Condividi o salva', true);
+    b.onclick = async () => { try { await navigator.share({ files: [file], title: filename }); close(); } catch (e) { if (e && e.name !== 'AbortError') alert('Condivisione non riuscita: usa "Scarica".'); } };
+    card.append(b);
+  }
+  const dl = btn('Scarica il PDF', canShare ? 'a' : true);
+  if (dl.tagName === 'BUTTON') { dl.onclick = () => { const a = document.createElement('a'); a.href = url; a.download = filename; document.body.appendChild(a); a.click(); a.remove(); }; }
+  else { dl.href = url; dl.download = filename; }
+  const op = btn('Apri il PDF', 'a'); op.href = url; op.target = '_blank'; op.rel = 'noopener';
+  const ch = document.createElement('button'); ch.textContent = 'Chiudi'; ch.style.cssText = 'margin-top:4px;background:none;border:none;color:#8B8178;font-size:15px;padding:8px;cursor:pointer;font-family:inherit';
+  ch.onclick = close;
+  card.append(dl, op, ch);
+  wrap.append(card);
+  wrap.addEventListener('click', (e) => { if (e.target === wrap) close(); });
+  document.body.appendChild(wrap);
+}
+// Crea il PDF A4 dal documento di stampa del computo (PrintableComputo) montato fuori schermo: intestazione e piè
+// in ogni pagina come nella stampa, pagine tagliate tra una riga e l'altra (mai a metà di una voce o di un testo).
+async function buildPdfFromPrintable(rootEl) {
+  const html2canvas = (await import('html2canvas')).default;
+  const { jsPDF } = await import('jspdf');
+  const doc = new jsPDF({ unit: 'mm', format: 'a4', compress: true });
+  const PW = 210; const PH = 297; const MX = 14; const MY = 16; const CW = PW - 2 * MX;
+  const outer = rootEl.querySelector('.print-only > table') || rootEl.querySelector('table');
+  const thead = outer?.querySelector(':scope > thead');
+  const tfoot = outer?.querySelector(':scope > tfoot');
+  const opts = { scale: 2, backgroundColor: '#ffffff', useCORS: true, logging: false, ignoreElements: (el) => !!(el.classList && el.classList.contains('app-shell')) };
+  const widthPx = rootEl.getBoundingClientRect().width || 688;
+  const k = CW / widthPx; // mm per pixel CSS
+  const shot = async (el) => (el ? html2canvas(el, opts) : null);
+  const headC = await shot(thead);
+  const footC = await shot(tfoot);
+  const headH = thead ? thead.getBoundingClientRect().height * k : 0;
+  const footH = tfoot ? tfoot.getBoundingClientRect().height * k : 0;
+  if (thead) thead.style.display = 'none';
+  if (tfoot) tfoot.style.display = 'none';
+  const inner = rootEl.firstElementChild;
+  const top0 = inner.getBoundingClientRect().top;
+  const total = Math.ceil(inner.getBoundingClientRect().height);
+  const avail = Math.max(100, Math.floor((PH - 2 * MY - headH - footH - (headH ? 3 : 0) - (footH ? 3 : 0)) / k));
+  // punti in cui NON si può tagliare: dentro una riga di tabella, un testo, un'immagine
+  const blocked = new Uint8Array(total + 2);
+  inner.querySelectorAll('tr, p, h1, h2, h3, h4, h5, li, img, div, span, td').forEach((el) => {
+    const tag = el.tagName;
+    if ((tag === 'DIV' || tag === 'SPAN' || tag === 'TD') && el.children.length) return;
+    const r = el.getBoundingClientRect();
+    if (!r.height || r.height > avail) return;
+    const a = Math.max(0, Math.ceil(r.top - top0) + 1); const b = Math.min(total, Math.floor(r.bottom - top0) - 1);
+    for (let y = a; y <= b; y++) blocked[y] = 1;
+  });
+  const cuts = [0];
+  while (cuts[cuts.length - 1] < total - 2) {
+    const start = cuts[cuts.length - 1];
+    const lim = start + avail;
+    if (lim >= total) { cuts.push(total); break; }
+    let y = lim;
+    while (y > start + avail * 0.35 && blocked[y]) y--;
+    if (blocked[y]) y = lim;
+    cuts.push(y);
+  }
+  // ritaglio di ogni pagina: finestra alta quanto la pagina, contenuto spostato in su
+  const clip = document.createElement('div');
+  clip.style.cssText = `position:absolute;left:-12000px;top:0;width:${widthPx}px;overflow:hidden;background:#fff`;
+  const parent = rootEl.parentNode;
+  const prevPos = rootEl.style.position; const prevLeft = rootEl.style.left;
+  parent.insertBefore(clip, rootEl);
+  clip.appendChild(rootEl);
+  rootEl.style.position = 'relative'; rootEl.style.left = '0px';
+  try {
+    for (let i = 1; i < cuts.length; i++) {
+      const a = cuts[i - 1]; const b = cuts[i];
+      clip.style.height = `${b - a}px`;
+      inner.style.marginTop = `${-a}px`;
+      const c = await html2canvas(clip, opts);
+      if (i > 1) doc.addPage();
+      let y = MY;
+      if (headC) { doc.addImage(headC.toDataURL('image/jpeg', 0.92), 'JPEG', MX, y, CW, headH); y += headH + 3; }
+      doc.addImage(c.toDataURL('image/jpeg', 0.9), 'JPEG', MX, y, CW, (b - a) * k);
+      if (footC) doc.addImage(footC.toDataURL('image/jpeg', 0.92), 'JPEG', MX, PH - MY - footH, CW, footH);
+    }
+  } finally {
+    inner.style.marginTop = '';
+    rootEl.style.position = prevPos; rootEl.style.left = prevLeft;
+    parent.insertBefore(rootEl, clip);
+    clip.remove();
+    if (thead) thead.style.display = '';
+    if (tfoot) tfoot.style.display = '';
+  }
+  return doc.output('blob');
+}
+
 // PDF dell'offerta compilata dall'impresa (bozza o versione inviata), generato nel browser e scaricato subito.
 // stato: 'bozza' | 'inviata'. jsPDF si carica solo quando serve.
 async function downloadOffertaPdf({ data, priceOf, notes, referente, email, telefono, notaGenerale, stato, sentAt }) {
@@ -12238,7 +12908,9 @@ async function downloadOffertaPdf({ data, priceOf, notes, referente, email, tele
   const safe = (x) => String(x || '').replace(/[^a-z0-9]+/gi, '_').replace(/^_|_$/g, '');
   const d = new Date();
   const stamp = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}_${String(d.getHours()).padStart(2, '0')}${String(d.getMinutes()).padStart(2, '0')}`;
-  doc.save(`Offerta_${safe(data.impresaNome)}_${safe(data.projectName)}_${stato === 'inviata' ? 'inviata' : 'bozza'}_${stamp}.pdf`);
+  const fname = `Offerta_${safe(data.impresaNome)}_${safe(data.projectName)}_${stato === 'inviata' ? 'inviata' : 'bozza'}_${stamp}.pdf`;
+  if (isTouchPdfDevice()) offerPdfFile(doc.output('blob'), fname);
+  else doc.save(fname);
 }
 
 // =================== Listino da far prezzare alle imprese ===================
@@ -13314,7 +13986,8 @@ export default function GestionaleEdilePreview() {
   const [rilievoProjectId, setRilievoProjectId] = useState(null); // progetto preselezionato quando si entra nel Rilievo planimetrico da una scheda progetto
 
   const [printJob, setPrintJob] = useState(null); // { project, revision, clientOnly }
-  const requestPdf = (project, revision, clientOnly) => setPrintJob({ project, revision, clientOnly });
+  const requestPdf = (project, revision, clientOnly) => setPrintJob({ project, revision, clientOnly, mobile: isTouchPdfDevice() });
+  const pdfCaptureRef = useRef(null);
 
   React.useEffect(() => {
     if (!printJob) return;
@@ -13340,6 +14013,23 @@ export default function GestionaleEdilePreview() {
           }
         })()
       : Promise.resolve();
+    if (printJob.mobile) {
+      // telefono/tablet: si crea il file PDF e lo si offre da condividere / scaricare
+      const variant = { true: 'cliente', riepilogo: 'riepilogo_cliente', impresa: 'impresa', false: 'completo', muto: 'senza_prezzi' }[String(printJob.clientOnly)] || 'computo';
+      const fname = `${pdfSafeName(printJob.project?.name) || 'Computo'}_${pdfSafeName(printJob.revision?.customName || printJob.revision?.label)}_${variant}.pdf`.replace(/__+/g, '_');
+      Promise.all([new Promise((r) => setTimeout(r, 400)), Promise.race([fontLoad, timeoutGuard])])
+        .then(async () => {
+          if (cancelled || !pdfCaptureRef.current) return;
+          const imgs = [...pdfCaptureRef.current.querySelectorAll('img')];
+          await Promise.race([Promise.all(imgs.map((im) => (im.complete ? null : new Promise((r) => { im.onload = r; im.onerror = r; })))), new Promise((r) => setTimeout(r, 3000))]);
+          if (document.fonts?.ready) await Promise.race([document.fonts.ready, new Promise((r) => setTimeout(r, 1500))]);
+          const blob = await buildPdfFromPrintable(pdfCaptureRef.current);
+          if (!cancelled) offerPdfFile(blob, fname);
+        })
+        .catch((e) => { console.error('PDF non creato:', e); if (!cancelled) alert('Non sono riuscito a creare il PDF su questo dispositivo. Riprova, oppure aprilo da computer.'); })
+        .finally(() => { if (!cancelled) setPrintJob(null); });
+      return () => { cancelled = true; };
+    }
     Promise.all([minWait, Promise.race([fontLoad, timeoutGuard])]).then(() => { if (!cancelled) window.print(); });
     const handleAfterPrint = () => setPrintJob(null);
     window.addEventListener('afterprint', handleAfterPrint);
@@ -13413,6 +14103,8 @@ export default function GestionaleEdilePreview() {
         .export-menu-item:hover { background: #F6F3EE !important; }
         @media (max-width: 700px) { .computo-toolbar > div { border-right: none !important; padding: 6px 10px !important; } }
         .print-only { display: none; }
+        .pdf-capture .print-only { display: block !important; }
+        .pdf-capture .print-only table { border-collapse: collapse; }
         /* Margine vero della pagina stampata: niente (testo, tabelle, intestazione, piè) tocca più il bordo
            fisico del foglio. Le immagini personalizzate di intestazione/piè riempiono la larghezza DISPONIBILE
            dentro questo margine, non il foglio intero — la loro dimensione si regola con la "scala" in
@@ -13518,10 +14210,20 @@ export default function GestionaleEdilePreview() {
           .form-grid { grid-template-columns: 1fr !important; }
         }
       `}</style>
-      {printJob && (
+      {printJob && !printJob.mobile && (
         <div className="print-only">
           <PrintableComputo project={printJob.project} revision={printJob.revision} clientOnly={printJob.clientOnly} studioSettings={studioSettings} />
         </div>
+      )}
+      {printJob && printJob.mobile && (
+        <>
+          <div className="no-print" style={{ position: 'fixed', inset: 0, zIndex: 4000, background: 'rgba(33,26,22,.45)', display: 'flex', alignItems: 'center', justifyContent: 'center', fontFamily: FONT }}>
+            <div style={{ background: '#fff', borderRadius: 18, padding: '22px 26px', fontSize: 17, color: '#2B2321', boxShadow: '0 12px 40px rgba(0,0,0,.25)' }}>Preparo il PDF…</div>
+          </div>
+          <div className="pdf-capture" ref={pdfCaptureRef} style={{ position: 'absolute', left: -12000, top: 0, width: 688, background: '#fff' }}>
+            <PrintableComputo project={printJob.project} revision={printJob.revision} clientOnly={printJob.clientOnly} studioSettings={studioSettings} />
+          </div>
+        </>
       )}
       <div className="no-print app-shell" style={{ display: 'flex', minHeight: '100vh', fontFamily: FONT, background: '#F4EFE8' }}>
       <div className={`sidebar-backdrop${mobileNavOpen ? ' open' : ''}`} onClick={() => setMobileNavOpen(false)} />
@@ -13709,7 +14411,7 @@ export default function GestionaleEdilePreview() {
           {page === 'confronto' && <ConfrontoPage projects={projects} />}
           {page === 'rilievo' && (
             <RilievoPage
-              projects={projects} setProjects={setProjects} listini={listini} initialProjectId={rilievoProjectId} orgId={profile?.org_id}
+              projects={projects} setProjects={setProjects} listini={listini} onUpdateListini={updateListini} initialProjectId={rilievoProjectId} orgId={profile?.org_id}
               renderComputo={(projectId) => {
                 const p = projects.find((x) => x.id === projectId);
                 if (!p) return null;
